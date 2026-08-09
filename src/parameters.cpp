@@ -107,7 +107,7 @@ std::vector<double> time_frame;
 
 MeasureGroup Measures;
 
-ofstream fout_out, fout_rtk, fout_global, fout_ppp; 
+ofstream fout_out, fout_rtk, fout_global, fout_ppp, fout_state;
 
 void readParameters(ros::NodeHandle &nh)
 {
@@ -222,6 +222,18 @@ void readParameters(ros::NodeHandle &nh)
                        p_gnss->rtk_satellite_visualization, true);
         nh.param<double>("gnss/rtk_satellite_display_radius",
                          p_gnss->rtk_satellite_display_radius, 50.0);
+        nh.param<bool>("gnss/rtk_satellite_obstruction_detection",
+                       p_gnss->rtk_satellite_obstruction_detection, true);
+        nh.param<double>("gnss/rtk_satellite_obstruction_range",
+                         p_gnss->rtk_satellite_obstruction_range, 50.0);
+        nh.param<double>("gnss/rtk_satellite_obstruction_radius",
+                         p_gnss->rtk_satellite_obstruction_radius, 0.5);
+        nh.param<double>("gnss/rtk_satellite_obstruction_density",
+                         p_gnss->rtk_satellite_obstruction_density, 8.0);
+        nh.param<double>("gnss/rtk_satellite_obstruction_bin_length",
+                         p_gnss->rtk_satellite_obstruction_bin_length, 1.0);
+        nh.param<double>("gnss/rtk_satellite_obstruction_min_range",
+                         p_gnss->rtk_satellite_obstruction_min_range, 2.0);
         std::string base_station_file;
         nh.param<string>("gnss/base_station_file", base_station_file, "2026-Aug-02_001813");
         if (p_gnss->use_double_differences)
@@ -341,6 +353,28 @@ Eigen::Matrix<double, 3, 1> SO3ToEuler(const SO3 &rot)
 void open_file()
 {
     fout_out.open(DEBUG_FILE_DIR("mat_out.txt"),ios::out);
+    fout_state.open(DEBUG_FILE_DIR("state_estimate.csv"), ios::out);
+    if (fout_state)
+    {
+        fout_state << "timestamp_lidar_s,timestamp_gnss_gpst_s,ecef_valid,"
+            "local_pos_x_m,local_pos_y_m,local_pos_z_m,"
+            "ecef_pos_x_m,ecef_pos_y_m,ecef_pos_z_m,"
+            "local_vel_x_mps,local_vel_y_mps,local_vel_z_mps,"
+            "ecef_vel_x_mps,ecef_vel_y_mps,ecef_vel_z_mps,"
+            "local_q_w,local_q_x,local_q_y,local_q_z,"
+            "ecef_q_w,ecef_q_x,ecef_q_y,ecef_q_z,"
+            "body_omega_x_radps,body_omega_y_radps,body_omega_z_radps,"
+            "body_acc_x_mps2,body_acc_y_mps2,body_acc_z_mps2,"
+            "gyro_bias_x_radps,gyro_bias_y_radps,gyro_bias_z_radps,"
+            "accel_bias_x_mps2,accel_bias_y_mps2,accel_bias_z_mps2,"
+            "local_gravity_x_mps2,local_gravity_y_mps2,local_gravity_z_mps2,"
+            "ecef_gravity_x_mps2,ecef_gravity_y_mps2,ecef_gravity_z_mps2,"
+            "input_satellites,valid_satellites,rtk_candidate_satellites,"
+            "gnss_initialized,gnss_updated,rtk_fix_status,lambda_ratio,"
+            "float_ambiguities,fixed_ambiguities,dd_factors_total\n";
+        fout_state.setf(ios::fixed, ios::floatfield);
+        fout_state.precision(9);
+    }
     if (GNSS_ENABLE)
     {
         fout_rtk.open(DEBUG_FILE_DIR("pos_rtk.txt"),ios::out);

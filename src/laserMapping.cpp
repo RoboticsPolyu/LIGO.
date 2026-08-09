@@ -47,6 +47,7 @@
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
 #include <map>
+#include <set>
 #include "li_initialization.h"
 #include <malloc.h>
 // #include <cv_bridge/cv_bridge.h>
@@ -98,6 +99,107 @@ struct VisualizedSatellite
     SatelliteMarkerStage stage = SatelliteMarkerStage::Raw;
 };
 
+struct SatelliteObstruction
+{
+    bool blocked = false;
+    double peak_density = 0.0;
+    std::vector<geometry_msgs::Point> blocking_points;
+};
+
+/**
+ * Test the finite RViz line-of-sight segment against the accumulated LiDAR
+ * map. Points are selected from a cylinder and accumulated in axial bins so
+ * an isolated return does not classify a satellite as obstructed.
+ */
+SatelliteObstruction detectSatelliteObstruction(
+    const IVoxType &map, const Eigen::Vector3d &origin,
+    const Eigen::Vector3d &unit_direction, double length, double radius,
+    double bin_length, double min_range, double density_threshold)
+{
+    SatelliteObstruction result;
+    if (length <= 0.0 || radius <= 0.0 || bin_length <= 0.0 ||
+        density_threshold <= 0.0 || map.grids_map_.empty()) return result;
+
+    const Eigen::Vector3d direction = unit_direction.normalized();
+    if (!direction.allFinite()) return result;
+    const double first_range = std::max(0.0, min_range);
+    if (first_range >= length) return result;
+
+    const size_t bin_count = static_cast<size_t>(
+        std::ceil((length - first_range) / bin_length));
+    std::vector<size_t> counts(bin_count, 0);
+    std::vector<std::vector<geometry_msgs::Point>> points_by_bin(bin_count);
+    std::set<std::tuple<int, int, int>> visited_grids;
+    const double grid_resolution = std::max(
+        1.0e-3, static_cast<double>(ivox_options_.resolution_));
+    const int grid_radius = static_cast<int>(std::ceil(radius / grid_resolution)) + 1;
+    const double sample_step = std::max(0.5 * grid_resolution, radius);
+
+    // Visit only voxel cells surrounding the ray instead of scanning the map.
+    for (double range = first_range; range <= length + sample_step;
+         range += sample_step)
+    {
+        const Eigen::Vector3d center = origin +
+            std::min(range, length) * direction;
+        const IVoxType::KeyType center_key = map.Pos2Grid(center.cast<float>());
+        for (int dx = -grid_radius; dx <= grid_radius; ++dx)
+            for (int dy = -grid_radius; dy <= grid_radius; ++dy)
+                for (int dz = -grid_radius; dz <= grid_radius; ++dz)
+                {
+                    const IVoxType::KeyType key = center_key +
+                        IVoxType::KeyType(dx, dy, dz);
+                    const auto key_tuple = std::make_tuple(key.x(), key.y(), key.z());
+                    if (!visited_grids.insert(key_tuple).second) continue;
+                    const auto grid = map.grids_map_.find(key);
+                    if (grid == map.grids_map_.end()) continue;
+                    const auto &node = grid->second->second;
+                    for (size_t point_index = 0; point_index < node.Size(); ++point_index)
+                    {
+                        const PointType point = node.GetPoint(point_index);
+                        const Eigen::Vector3d relative =
+                            point.getVector3fMap().cast<double>() - origin;
+                        const double axial_range = relative.dot(direction);
+                        if (axial_range < first_range || axial_range > length) continue;
+                        const Eigen::Vector3d radial =
+                            relative - axial_range * direction;
+                        if (radial.squaredNorm() > radius * radius) continue;
+                        const size_t bin = std::min(
+                            static_cast<size_t>((axial_range - first_range) /
+                                                bin_length),
+                            bin_count - 1);
+                        ++counts[bin];
+                        geometry_msgs::Point ros_point;
+                        ros_point.x = point.x;
+                        ros_point.y = point.y;
+                        ros_point.z = point.z;
+                        points_by_bin[bin].push_back(ros_point);
+                    }
+                }
+    }
+
+    const double full_bin_volume = M_PI * radius * radius * bin_length;
+    for (size_t i = 0; i < counts.size(); ++i)
+    {
+        const double remaining = length - first_range - i * bin_length;
+        const double volume = M_PI * radius * radius *
+            std::min(bin_length, remaining);
+        if (volume <= 0.0) continue;
+        const double density = counts[i] / volume;
+        result.peak_density = std::max(result.peak_density, density);
+        if (density >= density_threshold &&
+            counts[i] >= static_cast<size_t>(
+                std::max(1.0, std::ceil(density_threshold *
+                                       std::min(full_bin_volume, volume)))))
+        {
+            result.blocked = true;
+            result.blocking_points.insert(result.blocking_points.end(),
+                                          points_by_bin[i].begin(),
+                                          points_by_bin[i].end());
+        }
+    }
+    return result;
+}
+
 std_msgs::ColorRGBA satelliteStageColor(SatelliteMarkerStage stage,
                                         float alpha = 1.0f)
 {
@@ -138,6 +240,78 @@ geometry_msgs::Point eigenToRosPoint(const Eigen::Vector3d &point)
     return output;
 }
 
+void writeStateEstimate(double timestamp, const state_output &state,
+                        const GNSSProcess *gnss, bool gnss_updated)
+{
+    if (!fout_state) return;
+
+    const bool ecef_valid = gnss != nullptr && gnss->gnss_ready;
+    Eigen::Matrix3d ecef_from_local = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d ecef_anchor = Eigen::Vector3d::Constant(
+        std::numeric_limits<double>::quiet_NaN());
+    if (ecef_valid)
+    {
+        ecef_from_local = gnss->R_ecef_enu;
+        ecef_anchor = gnss->anc_ecef;
+        if (gnss->p_assign->isamCurrentEstimate.exists(E(0)) &&
+            gnss->p_assign->isamCurrentEstimate.exists(P(0)))
+        {
+            ecef_anchor = gnss->p_assign->isamCurrentEstimate.at<gtsam::Vector3>(E(0));
+            ecef_from_local =
+                gnss->p_assign->isamCurrentEstimate.at<gtsam::Rot3>(P(0)).matrix();
+        }
+    }
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    Eigen::Vector3d ecef_position = Eigen::Vector3d::Constant(nan);
+    Eigen::Vector3d ecef_velocity = Eigen::Vector3d::Constant(nan);
+    Eigen::Vector3d ecef_gravity = Eigen::Vector3d::Constant(nan);
+    if (ecef_valid)
+    {
+        ecef_position = ecef_anchor + ecef_from_local * state.pos;
+        ecef_velocity = ecef_from_local * state.vel;
+        ecef_gravity = ecef_from_local * state.gravity;
+    }
+    const Eigen::Quaterniond local_q(state.rot);
+    const Eigen::Quaterniond ecef_q = ecef_valid
+        ? Eigen::Quaterniond(ecef_from_local * state.rot)
+        : Eigen::Quaterniond(nan, nan, nan, nan);
+    const size_t input_satellites = gnss ? gnss->latestInputSatelliteCount() : 0;
+    const size_t valid_satellites = gnss ? gnss->latestValidSatelliteCount() : 0;
+    const size_t rtk_satellites = gnss ? gnss->rtkSatelliteDirections().size() : 0;
+
+    const auto write_vector = [&](const Eigen::Vector3d &value)
+    {
+        fout_state << ',' << value.x() << ',' << value.y() << ',' << value.z();
+    };
+    fout_state << timestamp << ',' << (gnss ? gnss->last_gnss_time : nan)
+               << ',' << static_cast<int>(ecef_valid);
+    write_vector(state.pos);
+    write_vector(ecef_position);
+    write_vector(state.vel);
+    write_vector(ecef_velocity);
+    fout_state << ',' << local_q.w() << ',' << local_q.x()
+               << ',' << local_q.y() << ',' << local_q.z()
+               << ',' << ecef_q.w() << ',' << ecef_q.x()
+               << ',' << ecef_q.y() << ',' << ecef_q.z();
+    write_vector(state.omg);
+    write_vector(state.acc);
+    write_vector(state.bg);
+    write_vector(state.ba);
+    write_vector(state.gravity);
+    write_vector(ecef_gravity);
+    fout_state << ',' << input_satellites << ',' << valid_satellites
+               << ',' << rtk_satellites
+               << ',' << static_cast<int>(ecef_valid)
+               << ',' << static_cast<int>(gnss_updated)
+               << ',' << (gnss ? gnss->rtk_fix_status : "DISABLED")
+               << ',' << (gnss ? gnss->last_lambda_ratio : 0.0)
+               << ',' << (gnss ? gnss->rtk_float_ambiguity_count : 0)
+               << ',' << (gnss ? gnss->rtk_fixed_ambiguity_count : 0)
+               << ',' << (gnss ? gnss->rtk_double_difference_factors : 0)
+               << '\n';
+}
+
 /**
  * Draw a compact satellite sky view around the rover antenna.  Each satellite
  * is assigned its highest processing stage so overlapping layers remain clear:
@@ -150,6 +324,7 @@ geometry_msgs::Point eigenToRosPoint(const Eigen::Vector3d &point)
  */
 void publishRtkSatellites(const ros::Publisher &publisher,
                           const GNSSProcess &gnss,
+                          const IVoxType *map,
                           const Eigen::Vector3d &receiver_local,
                           double timestamp)
 {
@@ -223,10 +398,34 @@ void publishRtkSatellites(const ros::Publisher &publisher,
     visualization_msgs::Marker rtk_rays =
         make_rays("satellite_rays_rtk_candidates",
                   SatelliteMarkerStage::RtkCandidate);
+    visualization_msgs::Marker blocked_points =
+        make_points("satellites_blocked", SatelliteMarkerStage::Raw);
+    visualization_msgs::Marker blocked_rays =
+        make_rays("satellite_rays_blocked", SatelliteMarkerStage::Raw);
+    blocked_points.color.r = blocked_rays.color.r = 1.0f;
+    blocked_points.color.g = blocked_rays.color.g = 0.05f;
+    blocked_points.color.b = blocked_rays.color.b = 0.05f;
+    blocked_points.color.a = 1.0f;
+    blocked_rays.color.a = 0.9f;
+    blocked_rays.scale.x = 0.24;
+    visualization_msgs::Marker blocking_cloud;
+    blocking_cloud.header = clear.header;
+    blocking_cloud.ns = "satellite_obstruction_points";
+    blocking_cloud.id = 0;
+    blocking_cloud.type = visualization_msgs::Marker::POINTS;
+    blocking_cloud.action = visualization_msgs::Marker::ADD;
+    blocking_cloud.pose.orientation.w = 1.0;
+    blocking_cloud.scale.x = blocking_cloud.scale.y = 0.32;
+    // Magenta is deliberately separate from every satellite-stage color and
+    // from the red blocked ray, making the supporting map returns visible.
+    blocking_cloud.color.r = 1.0f;
+    blocking_cloud.color.g = 0.05f;
+    blocking_cloud.color.b = 0.85f;
+    blocking_cloud.color.a = 1.0f;
 
     const geometry_msgs::Point receiver_point = eigenToRosPoint(receiver_local);
     size_t label_id = 100;
-    size_t raw_count = 0, valid_count = 0, rtk_count = 0;
+    size_t raw_count = 0, valid_count = 0, rtk_count = 0, blocked_count = 0;
     for (const auto &entry : satellites)
     {
         const auto &direction = entry.second.direction;
@@ -237,7 +436,23 @@ void publishRtkSatellites(const ros::Publisher &publisher,
         const geometry_msgs::Point equivalent_point = eigenToRosPoint(equivalent);
         visualization_msgs::Marker *points = nullptr;
         visualization_msgs::Marker *rays = nullptr;
-        if (stage == SatelliteMarkerStage::Raw)
+        SatelliteObstruction obstruction;
+        if (gnss.rtk_satellite_obstruction_detection && map != nullptr)
+            obstruction = detectSatelliteObstruction(
+                *map, receiver_local, direction.local_unit_direction,
+                gnss.rtk_satellite_obstruction_range,
+                gnss.rtk_satellite_obstruction_radius,
+                gnss.rtk_satellite_obstruction_bin_length,
+                gnss.rtk_satellite_obstruction_min_range,
+                gnss.rtk_satellite_obstruction_density);
+        if (obstruction.blocked)
+        {
+            points = &blocked_points; rays = &blocked_rays; ++blocked_count;
+            blocking_cloud.points.insert(blocking_cloud.points.end(),
+                                         obstruction.blocking_points.begin(),
+                                         obstruction.blocking_points.end());
+        }
+        else if (stage == SatelliteMarkerStage::Raw)
         {
             points = &raw_points; rays = &raw_rays; ++raw_count;
         }
@@ -263,9 +478,11 @@ void publishRtkSatellites(const ros::Publisher &publisher,
         label.pose.position.z += 1.8;
         label.pose.orientation.w = 1.0;
         label.scale.z = 1.8;
-        label.color = satelliteStageColor(stage);
+        label.color = obstruction.blocked ? blocked_points.color :
+                                             satelliteStageColor(stage);
         label.text = gnss_comm::sat2str(direction.satellite) +
-                     std::string(" [") + satelliteStageName(stage) + "]";
+                     std::string(" [") + satelliteStageName(stage) +
+                     (obstruction.blocked ? ", BLOCKED]" : "]");
         publisher.publish(label);
     }
 
@@ -284,6 +501,12 @@ void publishRtkSatellites(const ros::Publisher &publisher,
         publisher.publish(rtk_points);
         publisher.publish(rtk_rays);
     }
+    if (!blocked_points.points.empty())
+    {
+        publisher.publish(blocked_points);
+        publisher.publish(blocked_rays);
+    }
+    if (!blocking_cloud.points.empty()) publisher.publish(blocking_cloud);
 
     visualization_msgs::Marker legend;
     legend.header = clear.header;
@@ -299,7 +522,9 @@ void publishRtkSatellites(const ros::Publisher &publisher,
     legend.color.a = 0.95f;
     legend.text = "RAW-only(gray): " + std::to_string(raw_count) +
                   "  VALID(amber): " + std::to_string(valid_count) +
-                  "  RTK(green): " + std::to_string(rtk_count);
+                  "  RTK(green): " + std::to_string(rtk_count) +
+                  "  BLOCKED(red): " + std::to_string(blocked_count) +
+                  "  obstruction points(magenta)";
     publisher.publish(legend);
 }
 
@@ -1989,9 +2214,16 @@ int main(int argc, char** argv)
             {
                 const Eigen::Vector3d gnss_antenna_local =
                     kf_output.x_.pos + kf_output.x_.rot * p_gnss->Tex_imu_r;
-                publishRtkSatellites(rtk_satellite_pub, *p_gnss,
+                publishRtkSatellites(rtk_satellite_pub, *p_gnss, ivox_.get(),
                                      gnss_antenna_local, lidar_end_time);
             }
+            writeStateEstimate(lidar_end_time, kf_output.x_,
+                               GNSS_ENABLE ? p_gnss.get() : nullptr,
+                               GNSS_ENABLE && update_gnss &&
+                               std::abs((p_gnss->last_gnss_time -
+                                         time_diff_gnss_local) -
+                                        lidar_end_time) <=
+                                   p_gnss->gnss_sample_period);
             
             /*** Debug variables Logging ***/
             if (runtime_pos_log)
@@ -2021,6 +2253,7 @@ int main(int argc, char** argv)
         loop_rate.sleep();
     }
     fout_out.close();
+    fout_state.close();
     //--------------------------save map-----------------------------------
     /* 1. make sure you have enough memories
     /* 2. noted that pcd save will influence the real-time performences **/

@@ -219,6 +219,8 @@ void GNSSProcess::Reset()
   raw_satellite_directions_.clear();
   valid_satellite_directions_.clear();
   rtk_satellite_directions_.clear();
+  latest_input_satellite_count_ = 0;
+  latest_valid_satellite_count_ = 0;
   next_ambiguity_id_ = 0;
   rtk_dd_added_this_epoch_ = false;
   integer_solution_available = false;
@@ -363,6 +365,11 @@ void GNSSProcess::processGNSS(const std::vector<ObsPtr> &gnss_meas, state_output
   std::vector<EphemBasePtr> valid_ephems;
   valid_ephems.clear();
   valid_meas.clear();
+  std::set<uint32_t> input_satellites;
+  for (const ObsPtr &observation : gnss_meas)
+    if (observation) input_satellites.insert(observation->sat);
+  latest_input_satellite_count_ = input_satellites.size();
+  latest_valid_satellite_count_ = 0;
   if (gnss_meas.empty())  
   {
     raw_satellite_directions_.clear();
@@ -382,6 +389,10 @@ void GNSSProcess::processGNSS(const std::vector<ObsPtr> &gnss_meas, state_output
     updateGNSSStatistics(pos_gnss);
   }
   p_assign->processGNSSBase(gnss_meas, psr_meas_hatch_filter, valid_meas, valid_ephems, gnss_ready, ecef_pos, last_gnss_time);
+  std::set<uint32_t> valid_satellites;
+  for (const ObsPtr &observation : valid_meas)
+    if (observation) valid_satellites.insert(observation->sat);
+  latest_valid_satellite_count_ = valid_satellites.size();
   ROS_INFO_STREAM_THROTTLE(
       5.0, "GNSS/RTK runtime status: received epochs=" << received_epoch_count
            << ", input satellites=" << gnss_meas.size()

@@ -52,7 +52,7 @@ gnss:
     psr_dopp_weight: 1 # 10
     cp_weight: 10 
     # Float RTK: base epochs must use the same GPST seconds as rover observations.
-    use_double_differences: true
+    use_double_differences: false
     use_secondary: true                # GPS L2, Galileo E5b, BeiDou B2
     use_l5: true                       # add GPS L5/Galileo E5a/BeiDou B2a carrier DD factors
     # RINEX 3.02 file, ZIP archive, or directory. This directory contains two
@@ -83,6 +83,23 @@ gnss:
     # RViz equivalent sky view: retain true LOS direction at a local radius.
     rtk_satellite_visualization: true
     rtk_satellite_display_radius: 50.0
+    # Enable LiDAR-map obstruction classification for the displayed satellite
+    # lines of sight. A blocked ray is drawn thick red and labelled BLOCKED.
+
+    rtk_satellite_obstruction_detection: true
+    # Maximum distance [m] searched along the true LOS for building points.
+    # Independent of rtk_satellite_display_radius, which only controls RViz.
+    # Must be greater than rtk_satellite_obstruction_min_range.
+    rtk_satellite_obstruction_range: 100.0
+    # Cylinder radius R [m] around the receiver-to-satellite display ray.
+    rtk_satellite_obstruction_radius: 0.5
+    # Minimum local point density [points/m^3] required to mark a ray blocked.
+    rtk_satellite_obstruction_density: 10.0
+    # Axial length [m] of each density bin along the LOS cylinder.
+    rtk_satellite_obstruction_bin_length: 1.0
+    # Distance [m] from the GNSS antenna at which obstruction testing begins.
+    rtk_satellite_obstruction_min_range: 2.0
+
     gnss_meas_topic: "/ublox_driver/range_meas"           # GNSS raw measurement topic
     gnss_ephem_topic: "/ublox_driver/ephem"               # GPS, Galileo, BeiDou ephemeris
     gnss_glo_ephem_topic: "/ublox_driver/glo_ephem"       # GLONASS ephemeris

@@ -104,6 +104,17 @@ class GNSSProcess
   {
     return rtk_satellite_directions_;
   }
+  /// Unique satellite counts from the latest rover epoch, before and after
+  /// front-end measurement validation. These remain available before the
+  /// local/ECEF alignment needed by satellite visualization is initialized.
+  size_t latestInputSatelliteCount() const
+  {
+    return latest_input_satellite_count_;
+  }
+  size_t latestValidSatelliteCount() const
+  {
+    return latest_valid_satellite_count_;
+  }
   /// Filter an incoming rover epoch and either initialize or buffer it for Evaluate().
   void processGNSS(const std::vector<ObsPtr> &gnss_meas, state_output &state);
   /// Estimate the local-to-ECEF alignment from the initialization window.
@@ -213,6 +224,18 @@ class GNSSProcess
   int rtk_debug_epoch_interval = 10;
   bool rtk_satellite_visualization = true;
   double rtk_satellite_display_radius = 50.0;
+  // LiDAR-map line-of-sight test used by the RViz satellite display.
+  bool rtk_satellite_obstruction_detection = true;
+  /// Maximum LOS distance [m] searched for obstructing map points.
+  double rtk_satellite_obstruction_range = 50.0;
+  /// Radius [m] of the point-selection cylinder around a satellite LOS ray.
+  double rtk_satellite_obstruction_radius = 0.5;
+  /// Per-bin point-density threshold [points/m^3] for a blocked classification.
+  double rtk_satellite_obstruction_density = 8.0;
+  /// Length [m] of each independent density bin along the LOS cylinder.
+  double rtk_satellite_obstruction_bin_length = 1.0;
+  /// Near-antenna distance [m] excluded from the obstruction test.
+  double rtk_satellite_obstruction_min_range = 2.0;
   size_t rtk_fix_attempts = 0;
   size_t rtk_fix_successes = 0;
   size_t rtk_float_ambiguity_count = 0;
@@ -280,6 +303,8 @@ class GNSSProcess
     std::vector<RtkSatelliteDirection> raw_satellite_directions_;
     std::vector<RtkSatelliteDirection> valid_satellite_directions_;
     std::vector<RtkSatelliteDirection> rtk_satellite_directions_;
+    size_t latest_input_satellite_count_ = 0;
+    size_t latest_valid_satellite_count_ = 0;
 
     const ObsPtr obs;
     const EphemBasePtr ephem;
