@@ -110,7 +110,10 @@ extern double G_m_s2;
 #define ARRAY_FROM_EIGEN(mat)    mat.data(), mat.data() + mat.rows() * mat.cols()
 #define STD_VEC_FROM_EIGEN(mat)  vector<decltype(mat)::Scalar> (mat.data(), mat.data() + mat.rows() * mat.cols())
 #define DEBUG_FILE_DIR(name)     (string(string(ROOT_DIR) + "Log/"+ name))
-#define LOCAL_FILE_DIR(name)     (string(string(ROOT_DIR) + "Data/"+ name))
+// Preserve absolute input paths while keeping the historical Data/ lookup for
+// relative names supplied by the bundled configurations.
+#define LOCAL_FILE_DIR(name)     ((name).empty() || (name)[0] != '/' ? \
+                                  string(string(ROOT_DIR) + "Data/" + (name)) : (name))
 
 typedef pcl::PointXYZINormal PointType;
 typedef pcl::PointXYZRGB     PointTypeRGB;

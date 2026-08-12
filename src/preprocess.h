@@ -47,7 +47,7 @@ typedef pcl::PointXYZINormal PointType;
 typedef pcl::PointCloud<PointType> PointCloudXYZI;
 
 enum LID_TYPE{AVIA = 1, VELO16, OUST64, HESAIxt32}; //{1, 2, 3, 4}
-enum GT_FILE_TYPE{LIVOX = 1, URBAN, M2DGR}; //{1, 2, 3}
+enum GT_FILE_TYPE{LIVOX = 1, URBAN, M2DGR, INERTIAL_EXPLORER}; //{1, 2, 3, 4}
 enum TIME_UNIT{SEC = 0, MS = 1, US = 2, NS = 3};
 enum Feature{Nor, Poss_Plane, Real_Plane, Edge_Jump, Edge_Plane, Wire, ZeroPoint};
 enum Surround{Prev, Next};

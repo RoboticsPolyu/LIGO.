@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <map>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@ struct BaseCarrierObservation
   double frequency_hz = 0.0;
   double carrier_cycles = 0.0;
   double carrier_std_cycles = 0.0;
+  double pseudorange_m = std::numeric_limits<double>::quiet_NaN();
   uint8_t loss_of_lock = 0;
 };
 

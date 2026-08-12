@@ -39,15 +39,17 @@
 #include "GNSS_Assignment.h"
 #include "BaseStationData.h"
 
+#include <functional>
 #include <set>
 #include <string>
 #include <tuple>
 #include <utility>
 
-#include <pcl/registration/icp.h>
 using namespace gnss_comm;
 
-#define WINDOW_SIZE (10) // should be 0
+// Maximum buffered initialization window. Urban 10 Hz GNSS needs roughly
+// 15--20 seconds of motion before global yaw is observable.
+constexpr int GNSS_ALIGNMENT_WINDOW_MAX = 200;
 
 /**
  * GNSS/LiDAR/IMU factor-graph front end.
@@ -104,6 +106,17 @@ class GNSSProcess
   {
     return rtk_satellite_directions_;
   }
+  using SatelliteNlosTest = std::function<bool(
+      const Eigen::Vector3d &, const Eigen::Vector3d &)>;
+  /// Register the LiDAR-map LOS classifier used to gate DD candidates.
+  void setSatelliteNlosTest(SatelliteNlosTest test)
+  {
+    satellite_nlos_test_ = std::move(test);
+  }
+  const std::set<uint32_t> &nlosBlockedSatellites() const
+  {
+    return nlos_blocked_satellites_;
+  }
   /// Unique satellite counts from the latest rover epoch, before and after
   /// front-end measurement validation. These remain available before the
   /// local/ECEF alignment needed by satellite visualization is initialized.
@@ -132,13 +145,13 @@ class GNSSProcess
   bool AddFactor(gtsam::Rot3 rel_rot_, gtsam::Point3 rel_pos_, gtsam::Vector3 rel_v_, Eigen::Vector3d state_gravity, double delta_t, double time_current,
                 Eigen::Vector3d ba, Eigen::Vector3d bg,  Eigen::Vector3d pos, Eigen::Vector3d vel, Eigen::Vector3d acc, Eigen::Vector3d omg, Eigen::Matrix3d rot);
   std::map<sat_first, std::map<uint32_t, double[6]>> sat2cp; // 
-  std::vector<ObsPtr> gnss_meas_buf[WINDOW_SIZE+1]; //
+  std::vector<ObsPtr> gnss_meas_buf[GNSS_ALIGNMENT_WINDOW_MAX+1]; //
   std::vector<double> psr_meas_hatch_filter;
-  std::vector<EphemBasePtr> gnss_ephem_buf[WINDOW_SIZE+1]; // 
-  Eigen::Matrix3d rot_window[WINDOW_SIZE+1]; //
-  Eigen::Vector3d pos_window[WINDOW_SIZE+1]; //
-  Eigen::Vector3d pos_ecef_window[WINDOW_SIZE+1]; //
-  Eigen::Vector3d vel_window[WINDOW_SIZE+1]; //
+  std::vector<EphemBasePtr> gnss_ephem_buf[GNSS_ALIGNMENT_WINDOW_MAX+1]; //
+  Eigen::Matrix3d rot_window[GNSS_ALIGNMENT_WINDOW_MAX+1]; //
+  Eigen::Vector3d pos_window[GNSS_ALIGNMENT_WINDOW_MAX+1]; //
+  Eigen::Vector3d pos_ecef_window[GNSS_ALIGNMENT_WINDOW_MAX+1]; //
+  Eigen::Vector3d vel_window[GNSS_ALIGNMENT_WINDOW_MAX+1]; //
   Eigen::Vector3d Tex_imu_r;
   std::vector<double> pvt_time;
   std::vector<double> lla_time;
@@ -167,18 +180,24 @@ class GNSSProcess
   bool gnss_ready = false;
   int frame_count = 0; //
   int delete_thred = 0;
-  int wind_size = WINDOW_SIZE;
+  int wind_size = GNSS_ALIGNMENT_WINDOW_MAX;
   int norm_vec_num = 0;
   bool nolidar = false;
   bool nolidar_cur = false;
   std::vector<Eigen::Vector3d> norm_vec_holder;
   // double para_yaw_enu_local[1];
-  double para_rcv_dt[(WINDOW_SIZE+1)*4] = {0}; //
-  double para_rcv_ddt[WINDOW_SIZE+1] = {0}; //
+  double para_rcv_dt[(GNSS_ALIGNMENT_WINDOW_MAX+1)*4] = {0}; //
+  double para_rcv_ddt[GNSS_ALIGNMENT_WINDOW_MAX+1] = {0}; //
   Eigen::Vector3d anc_ecef, gravity_init;
   Eigen::Vector3d anc_local = Eigen::Vector3d::Zero();
   Eigen::Matrix3d R_ecef_enu;
   double yaw_enu_local = 0.0;
+  double alignment_min_displacement_m = 20.0;
+  double alignment_max_rmse_m = 10.0;
+  double alignment_roll_pitch_prior_deg = 1.0;
+  double alignment_yaw_prior_deg = 5.0;
+  double alignment_anchor_prior_m = 5.0;
+  bool alignment_use_pvt = false;
   
   /// Commit pending factors, enforce the fixed-lag window, and calculate an estimate.
   void runISAM2opt(void);
@@ -195,6 +214,7 @@ class GNSSProcess
   // Base/rover RTK controls. The legacy pseudorange/Doppler path remains on
   // the primary signal; use_secondary/use_l5 apply to the DD carrier path.
   bool use_double_differences = false;
+  bool use_dd_pseudorange = false;
   bool use_secondary = true;
   bool use_l5 = true;
   double base_epoch_tolerance = 0.05;
@@ -203,6 +223,7 @@ class GNSSProcess
   // Residual modelling floor only. Each DD factor also propagates the four
   // rover/base carrier-phase standard deviations from its observations.
   double double_difference_sigma_floor = 0.003;
+  double double_difference_pseudorange_sigma = 2.0;
   double ambiguity_prior_sigma = 100.0;
   // Conservative LAMBDA validation and fix-and-hold thresholds.
   bool enable_integer_fixing = true;
@@ -217,6 +238,7 @@ class GNSSProcess
   size_t rtk_base_epoch_misses = 0;
   size_t rtk_zero_factor_epochs = 0;
   size_t rtk_double_difference_factors = 0;
+  size_t rtk_dd_pseudorange_factors = 0;
   size_t rtk_secondary_factors = 0;
   size_t rtk_l5_factors = 0;
   // Runtime observability for distinguishing synchronized, float, and fixed RTK.
@@ -268,6 +290,7 @@ class GNSSProcess
         const std::vector<ObsPtr> &valid_observations,
         const std::vector<EphemBasePtr> &valid_ephemerides,
         const state_output &state);
+    void updateSatelliteNlosStatus(const Eigen::Vector3d &receiver_local);
     /// Add raw-frequency and supplementary wide-/narrow-lane carrier DD factors.
     void addDoubleDifferenceFactors(const std::vector<ObsPtr> &observations,
                                     const std::vector<EphemBasePtr> &ephemerides,
@@ -303,6 +326,8 @@ class GNSSProcess
     std::vector<RtkSatelliteDirection> raw_satellite_directions_;
     std::vector<RtkSatelliteDirection> valid_satellite_directions_;
     std::vector<RtkSatelliteDirection> rtk_satellite_directions_;
+    SatelliteNlosTest satellite_nlos_test_;
+    std::set<uint32_t> nlos_blocked_satellites_;
     size_t latest_input_satellite_count_ = 0;
     size_t latest_valid_satellite_count_ = 0;
 

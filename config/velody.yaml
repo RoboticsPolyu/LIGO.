@@ -88,18 +88,6 @@ gnss:
                     0, 1, 0,
                     0, 0, 1 ] # extrinsics of the GNSS receiver to IMU represented in IMU frame
 
-nmea:
-    nmea_enable: false # enable fuse ppp results of gnss observations
-    posit_odo_topic: "/ublox_driver/receiver_lla" # "/mavros/local_position/odom" #
-    ppp_std_thres: 1000.0 # ppp solution std thred
-    pos_noise: 1 # factor cov for position factors
-    nmea_weight: 1000.0 
-    nmea_local_time_diff: 18.0 # difference between PPP solution and local time (s)
-    ppp_file_name: "TST.pos" # "deg2.pos" # ""
-    ppp_anc: [3959058.559396, -87615.730649, 4983325.235812] # logo 
-             # [-2152900.934855,4380649.467661,4091851.462459] # bri 
-             # [-2169505.899002,4385241.855870,4078231.236204] # out  
-
 odometry: 
     publish_odometry_without_downsample: false
 

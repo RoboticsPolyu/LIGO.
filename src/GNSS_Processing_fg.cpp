@@ -35,6 +35,7 @@
  */
 
 #include "GNSS_Processing_fg.h"
+#include "utils/global_alignment.h"
 #include "LambdaAmbiguityResolver.h"
 #include "RtkSignalUtils.h"
 
@@ -187,7 +188,7 @@ void GNSSProcess::Reset()
   sat2cp.swap(empty_map_c);
   // sat2time_index.swap(empty_map_i);
   // sat2ephem.swap(empty_map_e);
-  for (size_t i = 0; i < WINDOW_SIZE+1; i++)
+  for (size_t i = 0; i < GNSS_ALIGNMENT_WINDOW_MAX+1; i++)
   {
     std::vector<ObsPtr> empty_vec_o;
     std::vector<EphemBasePtr> empty_vec_e;
@@ -219,6 +220,7 @@ void GNSSProcess::Reset()
   raw_satellite_directions_.clear();
   valid_satellite_directions_.clear();
   rtk_satellite_directions_.clear();
+  nlos_blocked_satellites_.clear();
   latest_input_satellite_count_ = 0;
   latest_valid_satellite_count_ = 0;
   next_ambiguity_id_ = 0;
@@ -436,6 +438,7 @@ void GNSSProcess::processGNSS(const std::vector<ObsPtr> &gnss_meas, state_output
   {
     updateRoverSatelliteDirections(gnss_meas, valid_meas, valid_ephems,
                                    state);
+    updateSatelliteNlosStatus(state.pos + state.rot * Tex_imu_r);
   }
 }
 
@@ -559,6 +562,18 @@ bool GNSSProcess::GNSSLIAlign()
     }
   }
 
+  const double initialization_displacement =
+      (pos_window[wind_size] - pos_window[0]).head<2>().norm();
+  if (initialization_displacement < alignment_min_displacement_m)
+  {
+    ROS_INFO_STREAM_THROTTLE(
+        5.0, "[GNSS-ALIGN] waiting for horizontal motion: displacement="
+                 << initialization_displacement << " m, required="
+                 << alignment_min_displacement_m << " m");
+    shiftInitializationWindow(1);
+    return false;
+  }
+
   std::vector<std::vector<ObsPtr>> curr_gnss_meas_buf;
   std::vector<std::vector<EphemBasePtr>> curr_gnss_ephem_buf;
   if ((pos_window[wind_size] - pos_window[0]).norm() < 10.0) // && pos_window[0].norm() < 10.0) 
@@ -624,7 +639,7 @@ bool GNSSProcess::GNSSLIAlign()
       // if (anc_local.norm() > 100)
       // {
       //   std::vector<Eigen::Vector3d> local_vs;
-      //   for (uint32_t i = 0; i < (WINDOW_SIZE+1); ++i)
+      //   for (uint32_t i = 0; i < (GNSS_ALIGNMENT_WINDOW_MAX+1); ++i)
       //       local_vs.push_back(vel_window[i]); // values at gnss measurement
       //   if (gnss_li_initializer.yaw_alignment(local_vs, rough_xyz, yaw_enu_local, para_rcv_ddt[0]))
       //   {
@@ -661,6 +676,34 @@ bool GNSSProcess::GNSSLIAlign()
         curr_gnss_meas_buf.push_back(gnss_meas_buf[i]);
         curr_gnss_ephem_buf.push_back(gnss_ephem_buf[i]);
       // }
+
+      if (alignment_use_pvt)
+      {
+        const double epoch_time = time2sec(gnss_meas_buf[i][0]->time);
+        const auto upper = std::lower_bound(pvt_time.begin(), pvt_time.end(),
+                                            epoch_time);
+        size_t pvt_index = 0;
+        if (upper == pvt_time.end()) pvt_index = pvt_time.size();
+        else pvt_index = static_cast<size_t>(upper - pvt_time.begin());
+        if (pvt_index > 0 &&
+            (pvt_index == pvt_time.size() ||
+             std::abs(pvt_time[pvt_index - 1] - epoch_time) <
+                 std::abs(pvt_time[pvt_index] - epoch_time)))
+          --pvt_index;
+        if (pvt_index >= pvt_time.size() ||
+            std::abs(pvt_time[pvt_index] - epoch_time) > 0.15)
+        {
+          ROS_WARN_STREAM_THROTTLE(
+              5.0, "[GNSS-ALIGN] no synchronized PVT sample for GPST="
+                       << std::fixed << std::setprecision(3) << epoch_time);
+          shiftInitializationWindow(1);
+          return false;
+        }
+        pos_ecef_window[i] = first_xyz_ecef_pvt +
+            ecef2rotation(first_xyz_ecef_pvt) * pvt_holder[pvt_index];
+        para_rcv_dt[4*i] = 0.0;
+        continue;
+      }
 
       GNSSLIInitializer gnss_li_initializer(curr_gnss_meas_buf, curr_gnss_ephem_buf, p_assign->latest_gnss_iono_params);
 
@@ -714,65 +757,37 @@ bool GNSSProcess::GNSSLIAlign()
       para_rcv_dt[4*i] = rough_xyzt(3+dt_idx);
     }
 
-    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_in (new pcl::PointCloud<pcl::PointXYZ>(wind_size+1, 1));
-    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_out (new pcl::PointCloud<pcl::PointXYZ>(wind_size+1, 1));
-
-    // Fill in the CloudIn data
-    // for (auto& point : *cloud_in)
+    std::vector<Eigen::Vector3d> local_alignment_positions;
+    std::vector<Eigen::Vector3d> ecef_alignment_positions;
+    local_alignment_positions.reserve(wind_size + 1);
+    ecef_alignment_positions.reserve(wind_size + 1);
     for (size_t i = 0; i < wind_size + 1; i++)
     {
-      cloud_in->points[i].x = pos_window[i](0);
-      cloud_in->points[i].y = pos_window[i](1);
-      cloud_in->points[i].z = pos_window[i](2);
-      cloud_out->points[i].x = pos_ecef_window[i](0);
-      cloud_out->points[i].y = pos_ecef_window[i](1);
-      cloud_out->points[i].z = pos_ecef_window[i](2);
+      local_alignment_positions.push_back(pos_window[i]);
+      ecef_alignment_positions.push_back(pos_ecef_window[i]);
     }
-    pcl::IterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ> icp;
-    icp.setInputSource(cloud_in);
-    icp.setInputTarget(cloud_out);
-    
-    pcl::PointCloud<pcl::PointXYZ> Final;
-    icp.align(Final);
-
-    std::cout << "ICP has " << (icp.hasConverged()?"converged":"not converged") << ", score: " << icp.getFitnessScore() << std::endl;
-    // std::cout << icp.getFinalTransformation() << std::endl;
-    // Eigen::Vector3d pos_trans;
-    // Eigen::Matrix3d rot_trans;
-    // TrajAlign(local_traj, enu_traj, pos_trans, rot_trans);
-    if (!icp.hasConverged())
+    ligo::GlobalAlignmentResult alignment;
+    if (!ligo::estimateYawOnlyGlobalAlignment(
+            local_alignment_positions, ecef_alignment_positions,
+            alignment_min_displacement_m, alignment_max_rmse_m, alignment))
     {
-        std::cerr << "Fail to obtain a coarse location.\n";
-        for (uint32_t i = 0; i < (wind_size); ++i)
-        {
-          gnss_meas_buf[i] = gnss_meas_buf[i+1];
-          gnss_ephem_buf[i] = gnss_ephem_buf[i+1];
-          rot_window[i] = rot_window[i+1];
-          pos_window[i] = pos_window[i+1];
-          vel_window[i] = vel_window[i+1];
-          pos_ecef_window[i] = pos_ecef_window[i+1];
-          para_rcv_dt[4*i] = para_rcv_dt[4*(i+1)];
-        }
-        frame_count = wind_size;
-        std::vector<ObsPtr> empty_vec_o;
-        std::vector<EphemBasePtr> empty_vec_e;
-        gnss_meas_buf[frame_count].swap(empty_vec_o);
-        gnss_ephem_buf[frame_count].swap(empty_vec_e);
-        return false;
+      ROS_WARN_STREAM_THROTTLE(
+          5.0, "[GNSS-ALIGN] rejected yaw-only trajectory alignment: "
+                   "displacement=" << alignment.displacement_m
+                << " m, rmse=" << alignment.rmse_m
+                << " m, maximum_rmse=" << alignment_max_rmse_m << " m");
+      shiftInitializationWindow(1);
+      return false;
     }
-    
-    Eigen::Matrix4d sim_trans = icp.getFinalTransformation().cast<double>();
-    // Eigen::Vector3d pos_nmea(nmea_meas_[0]->pose.pose.position.x, nmea_meas_[0]->pose.pose.position.y, nmea_meas_[0]->pose.pose.position.z);
-    // Eigen::Vector3d pos_nmea(nmea_meas_[0]->pose.pose.position.x, nmea_meas_[0]->pose.pose.position.y, nmea_meas_[0]->pose.pose.position.z);
-    anc_ecef = sim_trans.block<3, 1>(0, 3); // icp.getFinalTransformation().template block<3, 1>(0, 3); // pos_trans; // pos_nmea - pos_window[0]; //
-    
-    anc_local = Eigen::Vector3d::Zero(); // pos_window[0]; // [WINDOW_SIZE]; // ? 
-    yaw_enu_local = 0.0; // -2418165.665753, 5385967.410215, 2405315.115443; // 
+    anc_ecef = alignment.anchor_ecef;
+    anc_local = Eigen::Vector3d::Zero();
+    yaw_enu_local = alignment.yaw_rad;
     para_rcv_ddt[0] = 0.0; // 128.0;
-      
-    R_ecef_enu = sim_trans.block<3, 3>(0, 0); // ecef2rotation(anc_ecef) * Eigen::AngleAxisd(yaw_enu_local, Eigen::Vector3d::UnitZ()).matrix(); // * yawAngle; // * pitchAngle * rollAngle; //<< 0.772234, 0.501306, -0.390316,
-                      // 0.047633, 0.566933, 0.822386, 
-                      // 0.633550, -0.653666, 0.413926; //
+    R_ecef_enu = alignment.ecef_from_local;
+    ROS_INFO_STREAM("[GNSS-ALIGN] accepted yaw-only alignment: yaw="
+                    << yaw_enu_local * 180.0 / M_PI
+                    << " deg, displacement=" << alignment.displacement_m
+                    << " m, rmse=" << alignment.rmse_m << " m");
   }
     // Seed graph priors only after a valid anchor/alignment has been found.
     SetInit();
@@ -1130,6 +1145,35 @@ void GNSSProcess::updateRoverSatelliteDirections(
   }
 }
 
+void GNSSProcess::updateSatelliteNlosStatus(
+    const Eigen::Vector3d &receiver_local)
+{
+  nlos_blocked_satellites_.clear();
+  if (!rtk_satellite_obstruction_detection || !satellite_nlos_test_) return;
+
+  for (const RtkSatelliteDirection &direction : valid_satellite_directions_)
+  {
+    if (satellite_nlos_test_(receiver_local,
+                             direction.local_unit_direction))
+      nlos_blocked_satellites_.insert(direction.satellite);
+  }
+
+  if (rtk_debug && !nlos_blocked_satellites_.empty())
+  {
+    std::ostringstream blocked;
+    bool first = true;
+    for (const uint32_t satellite : nlos_blocked_satellites_)
+    {
+      if (!first) blocked << ',';
+      first = false;
+      blocked << sat2str(satellite);
+    }
+    ROS_INFO_STREAM_THROTTLE(
+        1.0, "[RTK-NLOS] blocked satellites=" << blocked.str()
+             << "; excluded from DD reference/subject selection");
+  }
+}
+
 // --------------------------------------------------------------------------
 // Synchronized base/rover multi-frequency double-difference carrier processing
 // --------------------------------------------------------------------------
@@ -1198,8 +1242,20 @@ void GNSSProcess::addDoubleDifferenceFactors(
     bool base_lock_lost;
   };
 
+  struct PseudorangeCandidate
+  {
+    size_t rover_index;
+    const BaseCarrierObservation *base;
+    Eigen::Vector3d satellite_ecef;
+    uint32_t system;
+    double rover_pseudorange_m;
+    double variance_m2;
+  };
+
   std::vector<Candidate> candidates;
+  std::vector<PseudorangeCandidate> pseudorange_candidates;
   size_t unsupported_signals = 0;
+  size_t nlos_satellite_rejections = 0;
   size_t invalid_carriers = 0;
   size_t missing_base_carriers = 0;
   size_t half_cycle_rejections = 0;
@@ -1214,6 +1270,14 @@ void GNSSProcess::addDoubleDifferenceFactors(
   for (size_t index = 0; index < observations.size(); ++index)
   {
     const ObsPtr &observation = observations[index];
+    // Gate the complete satellite before frequency classification. A blocked
+    // LOS can therefore become neither a reference nor a subject DD carrier.
+    if (observation &&
+        nlos_blocked_satellites_.count(observation->sat) > 0)
+    {
+      ++nlos_satellite_rejections;
+      continue;
+    }
     SvPosCals(observations[index], ephemerides[index]);
     for (size_t frequency_index = 0;
          frequency_index < observation->freqs.size(); ++frequency_index)
@@ -1246,6 +1310,21 @@ void GNSSProcess::addDoubleDifferenceFactors(
       else if (signal_band == RtkSignalBand::L5) ++rover_l5;
       else if (signal_band == RtkSignalBand::Extra) ++rover_extra;
       else if (signal_band == RtkSignalBand::Wide) ++rover_wide;
+      const BaseCarrierObservation *base = findMatchingBaseCarrier(
+          *base_epoch, observation->sat, normalized_frequency);
+      if (use_dd_pseudorange && signal_band == RtkSignalBand::Primary && base &&
+          frequency_index < observation->psr.size() &&
+          frequency_index < observation->psr_std.size() &&
+          std::isfinite(observation->psr[frequency_index]) &&
+          observation->psr[frequency_index] > 0.0 &&
+          std::isfinite(base->pseudorange_m) && base->pseudorange_m > 0.0)
+      {
+        const double rover_sigma = std::max(
+            static_cast<double>(observation->psr_std[frequency_index]), 0.1);
+        pseudorange_candidates.push_back(
+            {index, base, sv_pos, satsys(observation->sat, nullptr),
+             observation->psr[frequency_index], rover_sigma * rover_sigma});
+      }
       if (frequency_index >= observation->cp.size() ||
           frequency_index >= observation->cp_std.size() ||
           observation->cp[frequency_index] == 0.0)
@@ -1267,8 +1346,6 @@ void GNSSProcess::addDoubleDifferenceFactors(
         }
         continue;
       }
-      const BaseCarrierObservation *base = findMatchingBaseCarrier(
-          *base_epoch, observation->sat, normalized_frequency);
       if (!base)
       {
         ++missing_base_carriers;
@@ -1360,6 +1437,54 @@ void GNSSProcess::addDoubleDifferenceFactors(
           candidate.satellite_ecef, rover_ecef, ecef_from_local);
       if (local_direction.squaredNorm() <= 0.0) continue;
       rtk_satellite_directions_.push_back({satellite, local_direction});
+    }
+  }
+
+  const size_t pseudorange_factors_before = rtk_dd_pseudorange_factors;
+  // Code DDs use only satellites that survived the complete-satellite NLOS
+  // gate above. Choose one primary-code reference independently per system.
+  if (use_dd_pseudorange && pseudorange_candidates.size() >= 2)
+  {
+    std::map<uint32_t, size_t> pseudorange_reference;
+    for (size_t index = 0; index < pseudorange_candidates.size(); ++index)
+    {
+      const auto found = pseudorange_reference.find(
+          pseudorange_candidates[index].system);
+      if (found == pseudorange_reference.end() ||
+          pseudorange_candidates[index].variance_m2 <
+              pseudorange_candidates[found->second].variance_m2)
+        pseudorange_reference[pseudorange_candidates[index].system] = index;
+    }
+    const auto code_noise = gtsam::noiseModel::Robust::Create(
+        gtsam::noiseModel::mEstimator::Cauchy::Create(
+            3.0 * double_difference_pseudorange_sigma),
+        gtsam::noiseModel::Isotropic::Sigma(
+            1, double_difference_pseudorange_sigma));
+    for (size_t index = 0; index < pseudorange_candidates.size(); ++index)
+    {
+      const PseudorangeCandidate &satellite = pseudorange_candidates[index];
+      const PseudorangeCandidate &reference =
+          pseudorange_candidates[pseudorange_reference.at(satellite.system)];
+      if (&satellite == &reference) continue;
+      const double measured =
+          (satellite.rover_pseudorange_m - satellite.base->pseudorange_m) -
+          (reference.rover_pseudorange_m - reference.base->pseudorange_m);
+      if (nolidar)
+      {
+        p_assign->gtSAMgraph.add(ligo::DoubleDiffPseudorangeFactorNolidar(
+            R(frame_num), F(frame_num), Tex_imu_r,
+            base_station_data_.ecefPosition(), satellite.satellite_ecef,
+            reference.satellite_ecef, measured, code_noise));
+      }
+      else
+      {
+        p_assign->gtSAMgraph.add(ligo::DoubleDiffPseudorangeFactor(
+            E(0), P(0), A(frame_num), antenna_offset,
+            base_station_data_.ecefPosition(), satellite.satellite_ecef,
+            reference.satellite_ecef, measured, code_noise));
+      }
+      factor_ids.push_back(id_accumulate++);
+      ++rtk_dd_pseudorange_factors;
     }
   }
 
@@ -1689,6 +1814,7 @@ void GNSSProcess::addDoubleDifferenceFactors(
         << ",secondary:" << matched_secondary << ",l5:" << matched_l5
         << ",extra:" << matched_extra << ",wide:" << matched_wide << ']'
         << " rejected=[unsupported:" << unsupported_signals
+        << ",nlos_satellites:" << nlos_satellite_rejections
         << ",invalid_phase:" << invalid_carriers
         << ",no_base_signal:" << missing_base_carriers
         << ",half_cycle:" << half_cycle_rejections << ']'
@@ -1699,6 +1825,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
         << " groups=" << reference_by_group.size()
         << " references=[" << references.str() << ']'
         << " factors_added=" << epoch_factors
+        << " dd_pseudorange_added="
+        << (rtk_dd_pseudorange_factors - pseudorange_factors_before)
         << " dd_sigma_m=[min:"
         << (epoch_factors > 0 ? minimum_dd_sigma_m : 0.0)
         << ",mean:"
@@ -2482,8 +2610,18 @@ void GNSSProcess::SetInit()
     // cout << anc_ecef.transpose() << endl;
     p_assign->initialEstimate.insert(P(0), gtsam::Rot3(R_ecef_enu));
 
-    gtsam::PriorFactor<gtsam::Rot3> init_rot_ext(P(0), gtsam::Rot3(gtsam::Rot3(R_ecef_enu)), p_assign->priorextrotNoise);
-    gtsam::PriorFactor<gtsam::Vector3> init_pos_ext(E(0), gtsam::Vector3(anc_ecef[0], anc_ecef[1], anc_ecef[2]), p_assign->priorextposNoise);
+    const double roll_pitch_sigma =
+        alignment_roll_pitch_prior_deg * M_PI / 180.0;
+    const double yaw_sigma = alignment_yaw_prior_deg * M_PI / 180.0;
+    const auto alignment_rotation_prior = gtsam::noiseModel::Diagonal::Sigmas(
+        (gtsam::Vector3() << roll_pitch_sigma, roll_pitch_sigma, yaw_sigma).finished());
+    const auto alignment_anchor_prior = gtsam::noiseModel::Isotropic::Sigma(
+        3, alignment_anchor_prior_m);
+    gtsam::PriorFactor<gtsam::Rot3> init_rot_ext(
+        P(0), gtsam::Rot3(R_ecef_enu), alignment_rotation_prior);
+    gtsam::PriorFactor<gtsam::Vector3> init_pos_ext(
+        E(0), gtsam::Vector3(anc_ecef[0], anc_ecef[1], anc_ecef[2]),
+        alignment_anchor_prior);
     // gtsam::PriorFactor<gtsam::Vector4> init_dt(B(0), gtsam::Vector4(para_rcv_dt[wind_size*4], para_rcv_dt[wind_size*4+1], para_rcv_dt[wind_size*4+2], para_rcv_dt[wind_size*4+3]), p_assign->priordtNoise);
     gtsam::PriorFactor<gtsam::Vector4> init_dt(B(0), gtsam::Vector4(para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size]), p_assign->priordtNoise);
     // gtsam::PriorFactor<gtsam::Vector1> init_ddt(C(0), gtsam::Vector1(para_rcv_ddt[wind_size]), p_assign->priorddtNoise);

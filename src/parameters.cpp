@@ -36,6 +36,20 @@
 
 #include "parameters.h"
 
+#include <algorithm>
+#include <chrono>
+#include <iomanip>
+#include <sstream>
+
+std::string getCurrentTimeString() {
+    auto now = std::chrono::system_clock::now();
+    auto now_c = std::chrono::system_clock::to_time_t(now);
+
+    std::stringstream ss;
+    ss << std::put_time(std::localtime(&now_c), "%Y%m%d_%H%M%S");
+    return ss.str();
+}
+
 typename curvefitter::TrajectoryManager<4>::Ptr traj_manager = std::make_shared<curvefitter::TrajectoryManager<4>>();
 bool is_first_frame = true;
 double lidar_end_time = 0.0, first_lidar_time = 0.0, time_con = 0.0;
@@ -71,32 +85,28 @@ int    gt_file_type;
 std::vector<double> gravity_init, gravity;
 std::vector<double> extrinT(3, 0.0), extrinT_gnss(3, 0.0);
 std::vector<double> extrinR(9, 0.0), extrinR_gnss(9, 0.0);
-std::vector<double> ppp_anc(3, 0.0);
 bool   runtime_pos_log, pcd_save_en, path_en;
 bool   scan_pub_en, scan_body_pub_en;
 shared_ptr<Preprocess> p_pre;
 // shared_ptr<LI_Init> Init_LI;
 shared_ptr<ImuProcess> p_imu;
 shared_ptr<GNSSProcess> p_gnss;
-shared_ptr<NMEAProcess> p_nmea;
 double time_update_last = 0.0, time_current = 0.0, time_predict_last_const = 0.0, t_last = 0.0;
 
 std::string gnss_ephem_topic, gnss_glo_ephem_topic, gnss_meas_topic, gnss_iono_params_topic;
-std::string gt_fname, ephem_fname, ppp_fname;
+std::string gt_fname, ephem_fname;
 std::string gnss_tp_info_topic, local_trigger_info_topic, rtk_pvt_topic, rtk_lla_topic;
-std::string nmea_meas_topic;
 std::vector<double> default_gnss_iono_params(8, 0.0);
 double gnss_local_time_diff = 18.0;
-bool next_pulse_time_valid = false, update_gnss = false, update_nmea = false;
-bool time_diff_valid = false, is_first_gnss = true, is_first_nmea;
-double latest_gnss_time = -1, next_pulse_time = 0.0, last_nmea_time = -1; 
-double time_diff_gnss_local = 0.0, time_diff_nmea_local = 0.0;
+bool next_pulse_time_valid = false, update_gnss = false;
+bool time_diff_valid = false, is_first_gnss = true;
+double latest_gnss_time = -1, next_pulse_time = 0.0;
+double time_diff_gnss_local = 0.0;
 bool gnss_local_online_sync = true, nolidar = false; 
 double li_init_gyr_cov = 0.1, li_init_acc_cov = 0.1, lidar_time_inte = 0.1, first_imu_time = 0.0;
 int orig_odom_freq = 10;
 double online_refine_time = 20.0; //unit: s
 bool GNSS_ENABLE = true;
-bool NMEA_ENABLE = true;
 bool dyn_filter = false;
 double dyn_filter_resolution = 1.0;
 Eigen::Matrix3d Rot_gnss_init(Eye3d);
@@ -115,7 +125,6 @@ void readParameters(ros::NodeHandle &nh)
 //   Init_LI.reset(new LI_Init());
   p_imu.reset(new ImuProcess());
   p_gnss.reset(new GNSSProcess());
-  p_nmea.reset(new NMEAProcess());
   nh.param<bool>("prop_at_freq_of_imu", prop_at_freq_of_imu, 1);
   nh.param<bool>("check_satu", check_satu, 1);
   nh.param<int>("init_map_size", init_map_size, 100);
@@ -157,7 +166,6 @@ void readParameters(ros::NodeHandle &nh)
   nh.param<std::vector<double>>("mapping/gravity", gravity, std::vector<double>());
   nh.param<std::vector<double>>("mapping/gravity_init", gravity_init, std::vector<double>());
   nh.param<std::vector<double>>("mapping/extrinsic_T", extrinT, std::vector<double>());
-  nh.param<std::vector<double>>("nmea/ppp_anc", ppp_anc, std::vector<double>());
   nh.param<std::vector<double>>("mapping/extrinsic_R", extrinR, std::vector<double>());
   nh.param<bool>("odometry/publish_odometry_without_downsample", publish_odometry_without_downsample, false);
   nh.param<bool>("publish/path_en",path_en, true);
@@ -198,6 +206,7 @@ void readParameters(ros::NodeHandle &nh)
         nh.param<double>("gnss/psr_dopp_weight",p_gnss->relative_sqrt_info, 10);
         nh.param<double>("gnss/cp_weight",p_gnss->cp_weight, 0.1);
         nh.param<bool>("gnss/use_double_differences", p_gnss->use_double_differences, false);
+        nh.param<bool>("gnss/use_dd_pseudorange", p_gnss->use_dd_pseudorange, false);
         nh.param<bool>("gnss/use_secondary", p_gnss->use_secondary, true);
         nh.param<bool>("gnss/use_l5", p_gnss->use_l5, true);
         nh.param<double>("gnss/base_epoch_tolerance", p_gnss->base_epoch_tolerance, 0.05);
@@ -209,6 +218,8 @@ void readParameters(ros::NodeHandle &nh)
                          p_gnss->double_difference_sigma_floor))
           nh.param<double>("gnss/double_difference_sigma",
                            p_gnss->double_difference_sigma_floor, 0.003);
+        nh.param<double>("gnss/double_difference_pseudorange_sigma",
+                         p_gnss->double_difference_pseudorange_sigma, 2.0);
         nh.param<double>("gnss/ambiguity_prior_sigma", p_gnss->ambiguity_prior_sigma, 100.0);
         nh.param<bool>("gnss/enable_integer_fixing", p_gnss->enable_integer_fixing, true);
         nh.param<int>("gnss/lambda_min_ambiguities", p_gnss->lambda_min_ambiguities, 4);
@@ -246,7 +257,6 @@ void readParameters(ros::NodeHandle &nh)
         nh.param<string>("gnss/gnss_meas_topic",gnss_meas_topic,"/ublox_driver/range_meas");
         nh.param<string>("gnss/ephem_file_name",ephem_fname,"BRDM00DLR_S_20221870000_01D_MN.rnx");
         nh.param<string>("gnss/gt_file_name",gt_fname,"UrbanNav_TST_GT_raw.txt");
-        nh.param<string>("nmea/ppp_file_name",ppp_fname,"TST.pos");
         nh.param<string>("gnss/gnss_iono_params_topic",gnss_iono_params_topic,"/ublox_driver/iono_params");
         nh.param<string>("gnss/rtk_pvt_topic",rtk_pvt_topic,"/ublox_driver/receiver_pvt");
         nh.param<string>("gnss/rtk_lla_topic",rtk_lla_topic,"/ublox_driver/receiver_lla");
@@ -291,41 +301,33 @@ void readParameters(ros::NodeHandle &nh)
         nh.param<bool>("gnss/obs_from_rinex",p_gnss->p_assign->obs_from_rinex, false);
         nh.param<bool>("gnss/pvt_is_gt",p_gnss->p_assign->pvt_is_gt, false);
         nh.param<int>("gnss/window_size",p_gnss->wind_size, 2);
+        if (p_gnss->wind_size < 2 ||
+            p_gnss->wind_size > GNSS_ALIGNMENT_WINDOW_MAX)
+        {
+            ROS_WARN_STREAM("gnss/window_size=" << p_gnss->wind_size
+                            << " is outside [2, "
+                            << GNSS_ALIGNMENT_WINDOW_MAX
+                            << "]; clamping to the supported range");
+            p_gnss->wind_size = std::max(
+                2, std::min(p_gnss->wind_size, GNSS_ALIGNMENT_WINDOW_MAX));
+        }
+        nh.param<double>("gnss/alignment_min_displacement_m",
+                         p_gnss->alignment_min_displacement_m, 20.0);
+        nh.param<double>("gnss/alignment_max_rmse_m",
+                         p_gnss->alignment_max_rmse_m, 10.0);
+        nh.param<double>("gnss/alignment_roll_pitch_prior_deg",
+                         p_gnss->alignment_roll_pitch_prior_deg, 1.0);
+        nh.param<double>("gnss/alignment_yaw_prior_deg",
+                         p_gnss->alignment_yaw_prior_deg, 5.0);
+        nh.param<double>("gnss/alignment_anchor_prior_m",
+                         p_gnss->alignment_anchor_prior_m, 5.0);
+        nh.param<bool>("gnss/alignment_use_pvt",
+                       p_gnss->alignment_use_pvt, false);
         p_gnss->p_assign->initNoises();
     }
     else
     {
         nh.param<string>("gnss/rtk_pvt_topic",rtk_pvt_topic,"/ublox_driver/receiver_pvt");
-    }
-    nh.param<bool>("nmea/nmea_enable", NMEA_ENABLE, false);
-    cout << "nmea enable:" << NMEA_ENABLE << endl;
-    if (NMEA_ENABLE)
-    {
-        nh.param<bool>("gnss/outlier_rejection", p_nmea->p_assign->outlier_rej, false);
-        nh.param<double>("nmea/nmea_weight",p_nmea->nmea_weight, 0.1);
-        nh.param<string>("nmea/posit_odo_topic",nmea_meas_topic,"/mavros/local_position/odom");
-        p_nmea->gravity_init << VEC_FROM_ARRAY(gravity);
-        nh.param<double>("nmea/nmea_local_time_diff",time_diff_nmea_local, 0.0);
-        nh.param<double>("gnss/prior_noise",p_nmea->p_assign->prior_noise, 0.010);
-        nh.param<double>("gnss/marg_noise",p_nmea->p_assign->marg_noise, 0.010);
-        nh.param<double>("gnss/b_acc_noise",p_nmea->pre_integration->acc_w, 0.10);
-        nh.param<double>("gnss/b_omg_noise",p_nmea->pre_integration->gyr_w, 0.10);
-        nh.param<double>("gnss/acc_noise",p_nmea->pre_integration->acc_n, 0.10);
-        nh.param<double>("gnss/omg_noise",p_nmea->pre_integration->gyr_n, 0.10);
-        nh.param<double>("nmea/rot_noise",p_nmea->p_assign->rot_noise,1.0);
-        nh.param<double>("nmea/vel_noise",p_nmea->p_assign->vel_noise,1.0);
-        nh.param<double>("gnss/odo_noise",p_nmea->p_assign->odo_noise,0.1);
-        nh.param<double>("gnss/grav_noise",p_nmea->p_assign->grav_noise,0.1);
-        nh.param<double>("nmea/pos_noise",p_nmea->p_assign->pos_noise,0.1);
-        nh.param<int>("gnss/gtsam_variable_thres",p_nmea->delete_thred, 200);
-        nh.param<int>("gnss/gtsam_marg_variable_thres",p_nmea->p_assign->marg_thred, 1);
-        nh.param<double>("gnss/outlier_thres",p_nmea->p_assign->outlier_thres, 0.1);
-        nh.param<double>("gnss/outlier_thres_init",p_nmea->p_assign->outlier_thres_init, 0.1);
-        nh.param<double>("gnss/gnss_sample_period",p_nmea->nmea_sample_period, 0.1);
-        nh.param<double>("nmea/ppp_std_thres",p_nmea->p_assign->ppp_std_threshold, 20.0);
-        nh.param<bool>("gnss/nolidar",nolidar, false);
-        nh.param<int>("gnss/window_size",p_nmea->wind_size, 2);
-        p_nmea->p_assign->initNoises();
     }
 }
 
@@ -352,8 +354,9 @@ Eigen::Matrix<double, 3, 1> SO3ToEuler(const SO3 &rot)
 
 void open_file()
 {
-    fout_out.open(DEBUG_FILE_DIR("mat_out.txt"),ios::out);
-    fout_state.open(DEBUG_FILE_DIR("state_estimate.csv"), ios::out);
+    std::string timeStr = getCurrentTimeString();
+    fout_out.open(DEBUG_FILE_DIR("mat_out_" + timeStr + ".txt"), ios::out);
+    fout_state.open(DEBUG_FILE_DIR("state_estimate_" + timeStr + ".csv"), ios::out);
     if (fout_state)
     {
         fout_state << "timestamp_lidar_s,timestamp_gnss_gpst_s,ecef_valid,"
@@ -369,6 +372,8 @@ void open_file()
             "accel_bias_x_mps2,accel_bias_y_mps2,accel_bias_z_mps2,"
             "local_gravity_x_mps2,local_gravity_y_mps2,local_gravity_z_mps2,"
             "ecef_gravity_x_mps2,ecef_gravity_y_mps2,ecef_gravity_z_mps2,"
+            "anchor_e0_x_m,anchor_e0_y_m,anchor_e0_z_m,"
+            "alignment_p0_q_w,alignment_p0_q_x,alignment_p0_q_y,alignment_p0_q_z,"
             "input_satellites,valid_satellites,rtk_candidate_satellites,"
             "gnss_initialized,gnss_updated,rtk_fix_status,lambda_ratio,"
             "float_ambiguities,fixed_ambiguities,dd_factors_total\n";
@@ -420,31 +425,6 @@ void cout_state_to_file(Eigen::Vector3d &pos_lla)
         }
         // local_poses.push_back(kf_output.x_.pos);
         // local_rots.push_back(kf_output.x_.rot);
-        est_poses.push_back(pos_enu);
-        time_frame.push_back(time_predict_last_const);
-    }
-}
-
-void cout_state_to_file_nmea()
-{
-    {
-        Eigen::Vector3d pos_enu;
-        if (!nolidar)
-        {
-            Eigen::Vector3d truth_imu;
-            truth_imu << 0.0, 0.0, 0.14; // 0.0, 0.02, -0.43; // 
-            // Eigen::Vector3d pos_r = kf_output.x_.rot * p_nmea->Tex_imu_r + kf_output.x_.pos; // maybe improper.normalized()
-            Eigen::Vector3d pos_r = kf_output.x_.rot * truth_imu + kf_output.x_.pos; // maybe improper.normalized()
-            Eigen::Matrix3d enu_rot = p_nmea->p_assign->isamCurrentEstimate.at<gtsam::Rot3>(P(0)).matrix();
-            Eigen::Vector3d anc_cur = p_nmea->p_assign->isamCurrentEstimate.at<gtsam::Vector3>(E(0));
-            pos_enu = enu_rot * pos_r + anc_cur;
-        }
-        else
-        {
-            pos_enu = kf_output.x_.rot * p_nmea->Tex_imu_r + kf_output.x_.pos; // .normalized()
-        }
-        local_poses.push_back(kf_output.x_.pos);
-        local_rots.push_back(kf_output.x_.rot);
         est_poses.push_back(pos_enu);
         time_frame.push_back(time_predict_last_const);
     }

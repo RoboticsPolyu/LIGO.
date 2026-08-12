@@ -32,12 +32,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=Path,
-        help="save the combined figure to this file (for example plots/state.png)",
+        help=("output filename base; saves four files with _3d_trajectories, "
+              "_2d_trajectories, _velocities, and _alignment suffixes"),
     )
     parser.add_argument(
         "--absolute-ecef",
         action="store_true",
         help="plot absolute ECEF coordinates instead of offsets from the first valid point",
+    )
+    parser.add_argument(
+        "--ground-truth",
+        type=Path,
+        help="Inertial Explorer ground-truth report to overlay on ECEF trajectories",
     )
     parser.add_argument(
         "--no-show",
@@ -111,6 +117,42 @@ def xyz(data: np.ndarray, prefix: str, suffix: str) -> np.ndarray:
     )
 
 
+def load_inertial_explorer_gt(
+    path: Path, start_time: float, end_time: float
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Stream ECEF samples within the estimator interval from a large IE report."""
+    timestamps = []
+    positions = []
+    with path.open("r", encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            fields = line.split()
+            if len(fields) < 9:
+                continue
+            try:
+                timestamp = float(fields[0])
+            except ValueError:
+                continue
+            if timestamp < start_time:
+                continue
+            if timestamp > end_time:
+                # Numeric records are chronological; avoid scanning the 245 MB
+                # report after the requested interval has ended.
+                if timestamps:
+                    break
+                continue
+            try:
+                position = [float(fields[index]) for index in (6, 7, 8)]
+            except ValueError:
+                continue
+            timestamps.append(timestamp)
+            positions.append(position)
+    if not timestamps:
+        raise ValueError(
+            f"ground truth has no samples in [{start_time:.3f}, {end_time:.3f}]: {path}"
+        )
+    return np.asarray(timestamps), np.asarray(positions)
+
+
 def set_equal_3d_axes(axis: plt.Axes, points: np.ndarray) -> None:
     """Apply one scale to all 3D axes so geometry is not visually distorted."""
     if len(points) == 0:
@@ -129,8 +171,13 @@ def plot_trajectory(
     points: np.ndarray,
     title: str,
     labels: Tuple[str, str, str],
+    reference: np.ndarray = None,
 ) -> None:
-    axis.plot(points[:, 0], points[:, 1], points[:, 2], color="tab:blue", linewidth=1.2)
+    axis.plot(points[:, 0], points[:, 1], points[:, 2], color="tab:blue", linewidth=1.2,
+              label="estimate" if reference is not None else None)
+    if reference is not None:
+        axis.plot(reference[:, 0], reference[:, 1], reference[:, 2], color="tab:orange",
+                  linewidth=1.2, label="ground truth")
     axis.scatter(*points[0], color="tab:green", s=42, label="start", depthshade=False)
     axis.scatter(*points[-1], color="tab:red", s=42, label="end", depthshade=False)
     axis.set_title(title)
@@ -138,7 +185,51 @@ def plot_trajectory(
     axis.set_ylabel(labels[1])
     axis.set_zlabel(labels[2])
     axis.legend(loc="best")
-    set_equal_3d_axes(axis, points)
+    plotted_points = np.vstack((points, reference)) if reference is not None else points
+    set_equal_3d_axes(axis, plotted_points)
+
+
+def plot_trajectory_2d(
+    axis: plt.Axes,
+    points: np.ndarray,
+    title: str,
+    labels: Tuple[str, str],
+    reference: np.ndarray = None,
+    use_x_as_horizontal: bool = True,  # New parameter
+) -> None:
+    """Plot trajectory with selectable horizontal axis.
+
+    Args:
+        use_x_as_horizontal: If True, x is horizontal; if False, y is horizontal
+    """
+    # Select indices based on parameter
+    h_idx = 0 if use_x_as_horizontal else 1  # horizontal axis index
+    v_idx = 1 if use_x_as_horizontal else 0  # vertical axis index
+
+    # Plot using selected indices
+    axis.plot(points[:, h_idx], points[:, v_idx], color="tab:blue", linewidth=1.2,
+              label="estimate" if reference is not None else None)
+    if reference is not None:
+        axis.plot(reference[:, h_idx], reference[:, v_idx], color="tab:orange",
+                  linewidth=1.2, label="ground truth")
+
+    axis.scatter(points[0, h_idx], points[0, v_idx], color="tab:green",
+                 s=42, label="start", zorder=3)
+    axis.scatter(points[-1, h_idx], points[-1, v_idx], color="tab:red",
+                 s=42, label="end", zorder=3)
+
+    # Set labels based on selection
+    if use_x_as_horizontal:
+        axis.set_xlabel(labels[0])  # x label
+        axis.set_ylabel(labels[1])  # y label
+    else:
+        axis.set_xlabel(labels[1])  # y as horizontal
+        axis.set_ylabel(labels[0])  # x as vertical
+
+    axis.set_title(title)
+    axis.set_aspect("equal", adjustable="datalim")
+    axis.grid(True, alpha=0.3)
+    axis.legend(loc="best")
 
 
 def plot_velocity(
@@ -160,6 +251,36 @@ def plot_velocity(
     axis.set_ylabel("velocity [m/s]")
     axis.grid(True, alpha=0.3)
     axis.legend(loc="best", ncol=2)
+
+
+def plot_components(
+    axis: plt.Axes,
+    elapsed: np.ndarray,
+    values: np.ndarray,
+    labels: Tuple[str, ...],
+    title: str,
+    ylabel: str,
+) -> None:
+    for index, label in enumerate(labels):
+        axis.plot(elapsed, values[:, index], label=label, linewidth=1.0)
+    axis.set_title(title)
+    axis.set_xlabel("elapsed LiDAR time [s]")
+    axis.set_ylabel(ylabel)
+    axis.grid(True, alpha=0.3)
+    axis.legend(loc="best", ncol=2)
+
+
+def quaternion_to_euler_degrees(quaternion: np.ndarray) -> np.ndarray:
+    """Convert w-x-y-z quaternions to ZYX roll, pitch, yaw in degrees."""
+    norm = np.linalg.norm(quaternion, axis=1)
+    normalized = quaternion / norm[:, None]
+    w, x, y, z = normalized.T
+    roll = np.arctan2(2.0 * (w * x + y * z),
+                      1.0 - 2.0 * (x * x + y * y))
+    pitch = np.arcsin(np.clip(2.0 * (w * y - z * x), -1.0, 1.0))
+    yaw = np.arctan2(2.0 * (w * z + x * y),
+                     1.0 - 2.0 * (y * y + z * z))
+    return np.rad2deg(np.column_stack((roll, pitch, yaw)))
 
 
 def main() -> None:
@@ -202,17 +323,33 @@ def main() -> None:
         & np.all(np.isfinite(ecef_position_all), axis=1)
     )
 
-    figure = plt.figure(figsize=(15, 11), constrained_layout=True)
-    local_trajectory_axis = figure.add_subplot(2, 2, 1, projection="3d")
-    ecef_trajectory_axis = figure.add_subplot(2, 2, 2, projection="3d")
-    local_velocity_axis = figure.add_subplot(2, 2, 3)
-    ecef_velocity_axis = figure.add_subplot(2, 2, 4)
+    trajectory_3d_figure = plt.figure(figsize=(15, 7), constrained_layout=True)
+    local_trajectory_axis = trajectory_3d_figure.add_subplot(1, 2, 1, projection="3d")
+    ecef_trajectory_axis = trajectory_3d_figure.add_subplot(1, 2, 2, projection="3d")
+
+    trajectory_2d_figure, (local_trajectory_2d_axis, ecef_trajectory_2d_axis) = (
+        plt.subplots(1, 2, figsize=(15, 7), constrained_layout=True)
+    )
+    velocity_figure, (local_velocity_axis, ecef_velocity_axis) = plt.subplots(
+        1, 2, figsize=(15, 7), constrained_layout=True
+    )
+    alignment_figure, (anchor_axis, alignment_axis) = plt.subplots(
+        1, 2, figsize=(15, 7), constrained_layout=True
+    )
 
     plot_trajectory(
         local_trajectory_axis,
         local_position,
         "Local-frame trajectory",
         ("local x [m]", "local y [m]", "local z [m]"),
+    )
+    plot_trajectory_2d(
+        local_trajectory_2d_axis,
+        local_position,
+        "Local-frame trajectory (x-y)",
+        ("local x [m]", "local y [m]"),
+        reference=None,
+        use_x_as_horizontal=False,
     )
     plot_velocity(local_velocity_axis, elapsed_local, local_velocity, "Local-frame velocity")
 
@@ -222,6 +359,14 @@ def main() -> None:
         timestamp_ecef = timestamp[ecef_mask]
         ecef_anchor = ecef_position[0].copy()
         plotted_ecef = ecef_position if args.absolute_ecef else ecef_position - ecef_anchor
+        plotted_gt = None
+        if args.ground_truth:
+            if not args.ground_truth.is_file():
+                raise FileNotFoundError(f"ground-truth file does not exist: {args.ground_truth}")
+            _, gt_position = load_inertial_explorer_gt(
+                args.ground_truth, timestamp_ecef[0], timestamp_ecef[-1]
+            )
+            plotted_gt = gt_position if args.absolute_ecef else gt_position - gt_position[0]
         title = "ECEF trajectory (absolute)" if args.absolute_ecef else (
             "ECEF trajectory relative to first valid point\n"
             f"anchor = [{ecef_anchor[0]:.3f}, {ecef_anchor[1]:.3f}, {ecef_anchor[2]:.3f}] m"
@@ -232,6 +377,14 @@ def main() -> None:
             plotted_ecef,
             title,
             (f"{prefix} x [m]", f"{prefix} y [m]", f"{prefix} z [m]"),
+            plotted_gt,
+        )
+        plot_trajectory_2d(
+            ecef_trajectory_2d_axis,
+            plotted_ecef,
+            f"{prefix} trajectory (x-y)",
+            (f"{prefix} x [m]", f"{prefix} y [m]"),
+            plotted_gt,
         )
         plot_velocity(
             ecef_velocity_axis,
@@ -250,16 +403,76 @@ def main() -> None:
             0.5, 0.5, "No rows have ecef_valid=1", ha="center", va="center",
             transform=ecef_velocity_axis.transAxes,
         )
+        ecef_trajectory_2d_axis.set_title("ECEF trajectory (x-y) unavailable")
+        ecef_trajectory_2d_axis.text(
+            0.5, 0.5, "No rows have ecef_valid=1", ha="center", va="center",
+            transform=ecef_trajectory_2d_axis.transAxes,
+        )
 
-    figure.suptitle(f"LIGO state trajectory and velocity — {args.input.name}", fontsize=14)
+    anchor_columns = tuple(f"anchor_e0_{axis}_m" for axis in "xyz")
+    alignment_columns = tuple(
+        f"alignment_p0_q_{component}" for component in ("w", "x", "y", "z")
+    )
+    available_columns = set(data.dtype.names or ())
+    if set(anchor_columns + alignment_columns).issubset(available_columns):
+        anchor = np.column_stack([data[name] for name in anchor_columns]).astype(float)
+        alignment = np.column_stack(
+            [data[name] for name in alignment_columns]
+        ).astype(float)
+        alignment_mask = (
+            np.isfinite(timestamp)
+            & np.all(np.isfinite(anchor), axis=1)
+            & np.all(np.isfinite(alignment), axis=1)
+        )
+        if np.any(alignment_mask):
+            alignment_time = timestamp[alignment_mask]
+            elapsed_alignment = alignment_time - alignment_time[0]
+            alignment_euler = quaternion_to_euler_degrees(
+                alignment[alignment_mask]
+            )
+            plot_components(
+                anchor_axis, elapsed_alignment, anchor[alignment_mask],
+                ("x", "y", "z"), "E(0) ECEF anchor", "ECEF position [m]",
+            )
+            plot_components(
+                alignment_axis, elapsed_alignment, alignment_euler,
+                ("roll", "pitch", "yaw"),
+                "P(0) local-to-ECEF alignment (ZYX Euler)", "angle [deg]",
+            )
+        else:
+            for axis, title in ((anchor_axis, "E(0) unavailable"),
+                                (alignment_axis, "P(0) unavailable")):
+                axis.set_title(title)
+                axis.text(0.5, 0.5, "No finite alignment samples", ha="center",
+                          va="center", transform=axis.transAxes)
+    else:
+        for axis, title in ((anchor_axis, "E(0) unavailable"),
+                            (alignment_axis, "P(0) unavailable")):
+            axis.set_title(title)
+            axis.text(0.5, 0.5, "Not recorded in this CSV", ha="center",
+                      va="center", transform=axis.transAxes)
+
+    figures = (
+        (trajectory_3d_figure, "3d_trajectories", "3D trajectories"),
+        (trajectory_2d_figure, "2d_trajectories", "2D trajectories"),
+        (velocity_figure, "velocities", "Velocities"),
+        (alignment_figure, "alignment", "ECEF anchor and alignment"),
+    )
+    for figure, _, title in figures:
+        figure.suptitle(f"LIGO {title} — {args.input.name}", fontsize=14)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        figure.savefig(args.output, dpi=args.dpi)
-        print(f"Saved plot: {args.output}")
+        suffix = args.output.suffix or ".png"
+        stem = args.output.stem if args.output.suffix else args.output.name
+        for figure, label, _ in figures:
+            output_path = args.output.parent / f"{stem}_{label}{suffix}"
+            figure.savefig(output_path, dpi=args.dpi)
+            print(f"Saved plot: {output_path}")
     if not args.no_show:
         plt.show()
     else:
-        plt.close(figure)
+        for figure, _, _ in figures:
+            plt.close(figure)
 
 
 if __name__ == "__main__":

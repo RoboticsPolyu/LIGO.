@@ -111,8 +111,7 @@ catkin_package(
 add_executable(ligo_mapping src/laserMapping.cpp 
                 include/Urbannav_process/handler.cpp
                 src/li_initialization.cpp src/parameters.cpp src/preprocess.cpp src/Estimator.cpp 
-                src/IMU_Processing.cpp src/GNSS_Processing_fg.cpp src/BaseStationData.cpp src/LambdaAmbiguityResolver.cpp src/GNSS_Initialization.cpp src/GNSS_Assignment.cpp
-                src/NMEA_Processing_fg.cpp src/NMEA_Assignment.cpp)
+                src/IMU_Processing.cpp src/GNSS_Processing_fg.cpp src/BaseStationData.cpp src/LambdaAmbiguityResolver.cpp src/GNSS_Initialization.cpp src/GNSS_Assignment.cpp)
 target_link_libraries(ligo_mapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${CERES_LIBRARIES} ${OpenCV_LIBS} ${PYTHON_LIBRARIES} ceres gtsam ${ZIP_LIBRARY})
 target_link_libraries(ligo_mapping
 		dw

@@ -69,11 +69,9 @@ struct dyn_share_modified
 	Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> h_x;
 	Eigen::Matrix<T, 6, 1> z_IMU;
 	Eigen::Matrix<T, 6, 1> z_GNSS;
-	Eigen::Matrix<T, 9, 1> z_NMEA;
 	Eigen::Matrix<T, 6, 1> R_IMU;
 	// Eigen::Matrix<T, 6, 1> R_GNSS;
 	Eigen::Matrix<T, 6, 6> h_GNSS;
-	Eigen::Matrix<T, 9, 9> h_NMEA;
 	bool satu_check[6];
 };
 
@@ -343,67 +341,6 @@ public:
 		return;
 	}
 		
-	void update_iterated_dyn_share_NMEA() {
-		
-		dyn_share_modified<scalar_type> dyn_share;
-		for(int i=0; i<maximum_iter; i++)
-		{
-			dyn_share.valid = true;
-			h_dyn_share_modified_3(x_, P_.template block<3, 3>(0, 0), P_. template block<3, 3>(3, 3), dyn_share);
-
-			// Matrix<scalar_type, 9, 1> z = dyn_share.z_GNSS;
-		
-			// Matrix<double, 6, 6> Hsub_T = dyn_share.h_GNSS.transpose();
-			Matrix<double, n, 1> solution;
-			Matrix<double, n, 9> PHT;
-			Matrix<double, n, 9> K;
-			Matrix<double, 9, 9> HPHT;
-			Matrix<double, n, 9> KH;
-			// KH.setZero();
-			
-			{
-				// PHT.template block<n, 1>(0, 0) = P_.template block<n, 1>(0, 0); // * dyn_share.h_GNSS(0, 0); // Hsub_T;
-				// PHT.template block<n, 1>(0, 1) = P_.template block<n, 1>(0, 1); // * dyn_share.h_GNSS(1, 1); // Hsub_T;
-				// PHT.template block<n, 1>(0, 2) = P_.template block<n, 1>(0, 2); // * dyn_share.h_GNSS(2, 2); // Hsub_T;
-				// PHT.template block<n, 3>(0, 3) = P_.template block<n, 3>(0, 3) * dyn_share.h_NMEA.template block<3, 3>(3, 3).transpose();
-				// PHT.template block<n, 1>(0, 6) = P_.template block<n, 1>(0, 6); // * dyn_share.h_GNSS(0, 0); // Hsub_T;
-				// PHT.template block<n, 1>(0, 7) = P_.template block<n, 1>(0, 7); // * dyn_share.h_GNSS(1, 1); // Hsub_T;
-				// PHT.template block<n, 1>(0, 8) = P_.template block<n, 1>(0, 8); // * dyn_share.h_GNSS(2, 2); // Hsub_T;
-				PHT = P_.template block<n, 9>(0, 0) * dyn_share.h_NMEA.transpose();
-				// HPHT.template block<1, 9>(0, 0) = PHT.template block<1, 9>(0, 0); // * dyn_share.h_GNSS(0, 0);
-				// HPHT.template block<1, 9>(1, 0) = PHT.template block<1, 9>(1, 0); // * dyn_share.h_GNSS(1, 1);
-				// HPHT.template block<1, 9>(2, 0) = PHT.template block<1, 9>(2, 0); // * dyn_share.h_GNSS(2, 2);
-				// HPHT.template block<3, 9>(3, 0) = dyn_share.h_NMEA.template block<3, 3>(3, 3) * PHT.template block<3, 9>(3, 0);
-				// HPHT.template block<1, 9>(6, 0) = PHT.template block<1, 9>(6, 0); // * dyn_share.h_GNSS(0, 0);
-				// HPHT.template block<1, 9>(7, 0) = PHT.template block<1, 9>(7, 0); // * dyn_share.h_GNSS(1, 1);
-				// HPHT.template block<1, 9>(8, 0) = PHT.template block<1, 9>(8, 0); // * dyn_share.h_GNSS(2, 2);
-				HPHT = dyn_share.h_NMEA * PHT.template block<9, 9>(0, 0);
-				for (int m_ = 0; m_ < 9; m_++)
-				{
-					HPHT(m_,m_) += dyn_share.M_Noise;
-				}
-				K = PHT * HPHT.inverse();
-				// KH = K * dyn_share.h_GNSS;
-				// KH.template block<n, 1>(0, 0) = K.template block<n, 1>(0, 0); // * dyn_share.h_GNSS(0, 0);
-				// KH.template block<n, 1>(0, 1) = K.template block<n, 1>(0, 1); // * dyn_share.h_GNSS(1, 1);
-				// KH.template block<n, 1>(0, 2) = K.template block<n, 1>(0, 2); // * dyn_share.h_GNSS(2, 2);
-				// KH.template block<n, 3>(0, 3) = K.template block<n, 3>(0, 3) * dyn_share.h_NMEA.template block<3, 3>(3, 3);
-				// KH.template block<n, 1>(0, 6) = K.template block<n, 1>(0, 6); // * dyn_share.h_GNSS(0, 0);
-				// KH.template block<n, 1>(0, 7) = K.template block<n, 1>(0, 7); // * dyn_share.h_GNSS(1, 1);
-				// KH.template block<n, 1>(0, 8) = K.template block<n, 1>(0, 8); // * dyn_share.h_GNSS(2, 2);
-				KH = K * dyn_share.h_NMEA;
-			}
-			
-                                    
-            Matrix<scalar_type, n, 1> dx_ = K * dyn_share.z_NMEA;
-
-            P_ = P_ - KH * P_.template block<9, n>(0, 0);
-			x_.boxplus(dx_);
-		}
-		
-		return;
-	}
-	
 	void change_x(state &input_state)
 	{
 		x_ = input_state;

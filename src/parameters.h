@@ -41,7 +41,6 @@
 #include <cstring>
 #include "preprocess.h"
 #include "GNSS_Processing_fg.h"
-#include "NMEA_Processing_fg.h"
 #include "IMU_Processing.h"
 // #include "LI_init/LI_init.h"
 #include "Urbannav_process/handler.h"
@@ -98,33 +97,29 @@ extern int    gt_file_type;
 extern std::vector<double> gravity_init, gravity;
 extern std::vector<double> extrinT, extrinT_gnss;
 extern std::vector<double> extrinR, extrinR_gnss;
-extern std::vector<double> ppp_anc;
 extern bool   runtime_pos_log, pcd_save_en, path_en;
 extern bool   scan_pub_en, scan_body_pub_en;
 extern shared_ptr<Preprocess> p_pre;
 extern shared_ptr<ImuProcess> p_imu;
 extern shared_ptr<GNSSProcess> p_gnss;
-extern shared_ptr<NMEAProcess> p_nmea;
 extern bool is_first_frame;
 extern bool dyn_filter;
 extern double dyn_filter_resolution;
 
 extern std::string gnss_ephem_topic, gnss_glo_ephem_topic, gnss_meas_topic, gnss_iono_params_topic;
-extern std::string gt_fname, ephem_fname, ppp_fname;
+extern std::string gt_fname, ephem_fname;
 extern std::string gnss_tp_info_topic, local_trigger_info_topic, rtk_pvt_topic, rtk_lla_topic;
-extern std::string nmea_meas_topic;
 extern std::vector<double> default_gnss_iono_params;
 extern double gnss_local_time_diff, gnss_ekf_noise;
-extern bool next_pulse_time_valid, update_gnss, update_nmea;
-extern bool time_diff_valid, is_first_gnss, is_first_nmea;
-extern double latest_gnss_time, next_pulse_time, last_nmea_time; 
-extern double time_diff_gnss_local, time_diff_nmea_local;
+extern bool next_pulse_time_valid, update_gnss;
+extern bool time_diff_valid, is_first_gnss;
+extern double latest_gnss_time, next_pulse_time;
+extern double time_diff_gnss_local;
 extern bool gnss_local_online_sync, nolidar; 
 extern double li_init_gyr_cov, li_init_acc_cov, lidar_time_inte, first_imu_time;
 extern int orig_odom_freq;
 extern double online_refine_time; //unit: s
 extern bool GNSS_ENABLE;
-extern bool NMEA_ENABLE;
 extern double time_update_last, time_current, time_predict_last_const, t_last;
 extern Eigen::Matrix3d Rot_gnss_init;
 
@@ -140,5 +135,4 @@ void readParameters(ros::NodeHandle &n);
 void open_file();
 Eigen::Matrix<double, 3, 1> SO3ToEuler(const SO3 &orient);
 void cout_state_to_file(Eigen::Vector3d &pos_enu);
-void cout_state_to_file_nmea();
 void reset_cov_output(Eigen::Matrix<double, 24, 24> & P_init_output);

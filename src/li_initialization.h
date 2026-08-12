@@ -56,7 +56,6 @@ extern std::deque<PointCloudXYZI::Ptr>  lidar_buffer;
 extern std::deque<double>               time_buffer;
 extern std::deque<sensor_msgs::Imu::Ptr> imu_deque;
 extern std::queue<std::vector<ObsPtr>> gnss_meas_buf;
-extern std::queue<nav_msgs::OdometryPtr> nmea_meas_buf;
 extern std::mutex m_time;
 extern bool lidar_pushed, imu_pushed;
 extern double imu_first_time;
@@ -64,9 +63,6 @@ extern bool lose_lid;
 extern sensor_msgs::Imu imu_last, imu_next;
 extern PointCloudXYZI::Ptr  ptr_con;
 extern double s_plot[MAXN], s_plot3[MAXN];
-extern bool first_gps;
-extern Eigen::Vector3d first_gps_lla;
-extern Eigen::Vector3d first_gps_ecef;
 // extern sensor_msgs::Imu::ConstPtr imu_last_ptr;
 
 void gnss_ephem_callback(const GnssEphemMsgConstPtr &ephem_msg);
@@ -82,10 +78,6 @@ void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg);
 void livox_pcl_cbk(const livox_ros_driver::CustomMsg::ConstPtr &msg); 
 void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in); 
 // void LI_Init_set();
-bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, queue<nav_msgs::OdometryPtr> &nmea_msg);
-
-// bool sync_packages_nmea(MeasureGroup &meas, queue<nav_msgs::Odometry> &nmea_msg);
-void nmea_meas_callback(const nav_msgs::OdometryConstPtr &meas_msg);
-void gpsHandler(const sensor_msgs::NavSatFixConstPtr& gpsMsg);
+bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg);
 
 // #endif

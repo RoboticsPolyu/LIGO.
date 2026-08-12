@@ -746,3 +746,30 @@ void GtfromTXT_LIVOX(const std::string &gt_filepath, std::vector<Eigen::Vector4d
     std::cout << "gt size:" << gt.size() << std::endl;  
     gt_file.close();
 }
+
+void GtfromTXT_INERTIAL_EXPLORER(
+    const std::string &gt_filepath, std::vector<Eigen::Vector4d> &gt)
+{
+    std::ifstream gt_file(gt_filepath);
+    if (!gt_file.is_open())
+    {
+        std::cerr << "Unable to open Inertial Explorer ground truth: "
+                  << gt_filepath << std::endl;
+        return;
+    }
+
+    std::string line;
+    while (std::getline(gt_file, line))
+    {
+        std::stringstream ss(line);
+        double utc_time, week, gps_time, latitude, longitude, height;
+        if (!(ss >> utc_time >> week >> gps_time >> latitude >> longitude >> height))
+        {
+            continue;  // Report metadata, column headings, and warnings.
+        }
+        Eigen::Vector4d gt_vec;
+        gt_vec << utc_time, latitude, longitude, height;
+        gt.push_back(gt_vec);
+    }
+    std::cout << "Inertial Explorer gt size:" << gt.size() << std::endl;
+}

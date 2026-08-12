@@ -52,12 +52,11 @@ gnss:
     psr_dopp_weight: 1 # 10
     cp_weight: 10 
     # Float RTK: base epochs must use the same GPST seconds as rover observations.
-    use_double_differences: false
+    use_double_differences: true
+    use_dd_pseudorange: false       # add primary-band code DD factors after NLOS rejection
     use_secondary: true                # GPS L2, Galileo E5b, BeiDou B2
     use_l5: true                       # add GPS L5/Galileo E5a/BeiDou B2a carrier DD factors
-    # RINEX 3.02 file, ZIP archive, or directory. This directory contains two
-    # consecutive HKSC hourly observation archives.
-    # base_station_file: "2026-Aug-02_001813"
+    # HKSC RINEX for 2025-03-17, covering this bag's GPST near 112325 s.
     base_station_file: "2026-Aug-02_200510"
     base_epoch_tolerance: 0.05
     # Base RINEX is 1 Hz; keep this independent of 10 Hz rover GNSS period.
@@ -69,7 +68,7 @@ gnss:
     double_difference_sigma_floor: 0.01 # 0.003
     ambiguity_prior_sigma: 100.0
     # LAMBDA partial ambiguity resolution and fix-and-hold constraints.
-    enable_integer_fixing: true
+    enable_integer_fixing: false
     # This dataset normally has three stable integer-compatible DD arcs after
     # elevation filtering; covariance and ratio gates still protect the fix.
     lambda_min_ambiguities: 3
@@ -117,7 +116,20 @@ gnss:
     gnss_sample_period: 0.1             # = 1 / frequency of GNSS obs
     outlier_thres: 1 # 1                # parameter for robust function of GNSS factors
     outlier_thres_init: 10 # 10         # parameter for robust fucntion of initial GNSS factors
-    window_size: 10 # <= 10             # window size of GNSS observations used for intialization
+    # 201 epochs at 10 Hz provide about 20 seconds of motion for robust yaw.
+    window_size: 200
+    alignment_min_displacement_m: 20.0
+    alignment_max_rmse_m: 10.0
+    # PVT-backed initialization is substantially more reliable than the
+    # subsequent urban raw-GNSS residuals; keep the global frame observable
+    # without allowing multipath/DD outliers to drag E(0) and P(0).
+    alignment_roll_pitch_prior_deg: 0.1
+    alignment_yaw_prior_deg: 0.5
+    alignment_anchor_prior_m: 0.2
+    # This bag provides synchronized receiver_pvt ground truth at ~10 Hz.
+    # Use it only for the initial local/global transform; raw GNSS factors
+    # remain active after initialization.
+    alignment_use_pvt: true
     prior_noise: 1000 # 100             # factor cov for initial factors
     marg_noise: 0.1                     # factor cov for marginalized factors
     odo_noise: 0.1 # 0.1 10                # factor cov for LiDAR-Inertial factors
@@ -133,18 +145,6 @@ gnss:
     gnss_extrinsic_R: [ 1, 0, 0,
                     0, 1, 0,
                     0, 0, 1 ]            # extrinsics of the GNSS receiver to IMU represented in IMU frame
-
-nmea:
-    nmea_enable: false # enable fuse ppp results of gnss observations
-    posit_odo_topic: "/ublox_driver/receiver_lla" # "/mavros/local_position/odom" # ppp solutions topic
-    ppp_std_thres: 1000.0 # ppp solution std thred
-    pos_noise: 1 # factor cov for position factors
-    nmea_weight: 1000.0 
-    nmea_local_time_diff: 18.0 # 27.062 # difference between PPP solution and local time (s)
-    ppp_file_name: "deg2.pos" # "deg2.pos" # ""
-    ppp_anc: [3959058.559396, -87615.730649, 4983325.235812] # logo 
-             # [-2152900.934855,4380649.467661,4091851.462459] # bri 
-             # [-2169505.899002,4385241.855870,4078231.236204] # out  
 
 odometry: 
     publish_odometry_without_downsample: false # true: publish odometry results in local world frame at point sampling frequency

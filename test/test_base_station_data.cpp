@@ -48,6 +48,8 @@ TEST(BaseStationData, LoadsRinex302AndMatchesPrimarySecondaryL5)
   EXPECT_NEAR(l5->carrier_cycles, 80743528.462, 1e-6);
   EXPECT_EQ(l5->loss_of_lock, 0);
   EXPECT_DOUBLE_EQ(l5->carrier_std_cycles, 0.01);
+  EXPECT_TRUE(std::isfinite(l5->pseudorange_m));
+  EXPECT_GT(l5->pseudorange_m, 1.0e7);
 
   double matched_timestamp = 0.0;
   EXPECT_NE(data.epoch(timestamp + 0.004, 0.01, &matched_timestamp), nullptr);

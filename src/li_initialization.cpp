@@ -49,9 +49,6 @@ sensor_msgs::Imu imu_last, imu_next;
 PointCloudXYZI::Ptr  ptr_con(new PointCloudXYZI());
 double s_plot[MAXN], s_plot3[MAXN];
 
-bool first_gps = false;
-Eigen::Vector3d first_gps_lla;
-Eigen::Vector3d first_gps_ecef;
 condition_variable sig_buffer;
 int loop_count = 0;
 int scan_count_point = 0;
@@ -62,7 +59,6 @@ std::deque<PointCloudXYZI::Ptr>  lidar_buffer;
 std::deque<double>               time_buffer;
 std::deque<sensor_msgs::Imu::Ptr> imu_deque;
 std::queue<std::vector<ObsPtr>> gnss_meas_buf;
-std::queue<nav_msgs::OdometryPtr> nmea_meas_buf;
 
 void gnss_ephem_callback(const GnssEphemMsgConstPtr &ephem_msg)
 {
@@ -87,7 +83,11 @@ void gnss_iono_params_callback(const StampedFloat64ArrayConstPtr &iono_msg)
 
 void rtk_pvt_callback(const GnssPVTSolnMsgConstPtr &groundt_pvt)
 {
-    double ts = time2sec(gst2time(groundt_pvt->time.week, groundt_pvt->time.tow));
+    // The u-blox PVT message carries GPS week and time-of-week, matching the
+    // raw range measurements.  Treating this as Galileo system time shifts
+    // the absolute epoch and prevents otherwise synchronized samples from
+    // being paired during GNSS/LiDAR initialization.
+    double ts = time2sec(gpst2time(groundt_pvt->time.week, groundt_pvt->time.tow));
     p_gnss->inputpvt(ts, groundt_pvt->latitude, groundt_pvt->longitude, groundt_pvt->altitude, groundt_pvt->carr_soln, groundt_pvt->diff_soln);
 }
 
@@ -116,41 +116,6 @@ void gnss_meas_callback(const GnssMeasMsgConstPtr &meas_msg)
 void gnss_meas_callback_urbannav(const nlosExclusion::GNSS_Raw_ArrayConstPtr &meas_msg)
 {
     rtklib_gnss_meas_callback(meas_msg, gnss_meas_buf);
-}
-
-void nmea_meas_callback(const nav_msgs::OdometryConstPtr &meas_msg)
-{    
-    nav_msgs::OdometryPtr nmea_meas(new nav_msgs::Odometry(*meas_msg));
-    last_nmea_time = nmea_meas->header.stamp.toSec();
-    nmea_meas_buf.push(std::move(nmea_meas)); // ?
-}
-
-void gpsHandler(const sensor_msgs::NavSatFixConstPtr& gpsMsg)
-{
-    if (gpsMsg->status.status != 0)
-        return;
-
-    Eigen::Vector3d trans_local_;
-    if (!first_gps) {
-        first_gps = true;
-        Eigen::Vector3d geo;
-        geo << gpsMsg->latitude, gpsMsg->longitude, gpsMsg->altitude;
-        first_gps_lla = geo;
-        first_gps_ecef = geo2ecef(geo);
-    }
-    Eigen::Vector3d cur_ecef = geo2ecef(Eigen::Vector3d(gpsMsg->latitude, gpsMsg->longitude, gpsMsg->altitude));
-    trans_local_ = ecef2enu(first_gps_lla, cur_ecef - first_gps_ecef);
-
-    nav_msgs::Odometry gps_odom;
-    gps_odom.header.stamp = gpsMsg->header.stamp;
-    // gps_odom->header.frame_id = "map";
-    gps_odom.pose.pose.position.x = trans_local_[0];
-    gps_odom.pose.pose.position.y = trans_local_[1];
-    gps_odom.pose.pose.position.z = trans_local_[2];
-    // gps_odom->pose.pose.orientation = tf::createQuaternionMsgFromRollPitchYaw(0.0, 0.0, 0.0);
-    // pubGpsOdom.publish(gps_odom);
-    // gpsQueue.push_back(gps_odom);
-    nmea_meas_buf.push(nav_msgs::OdometryPtr(new nav_msgs::Odometry(gps_odom)));
 }
 
 void local_trigger_info_callback(const ligo::LocalSensorExternalTriggerConstPtr &trigger_msg) // pps time sync
@@ -336,11 +301,11 @@ void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in)
     // sig_buffer.notify_all();
 }
 
-bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, queue<nav_msgs::OdometryPtr> &nmea_msg)
+bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg)
 {
     if (nolidar)
     {
-        if (is_first_gnss && !NMEA_ENABLE)
+        if (is_first_gnss)
         {
             if (gnss_meas_buf.empty())
             {
@@ -374,25 +339,6 @@ bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, que
             }
         }
 
-        if (is_first_nmea && NMEA_ENABLE)
-        {
-            if (nmea_meas_buf.empty())
-            {
-                return false;
-            }
-            else
-            {
-                while (!imu_deque.empty())
-                {
-                    imu_deque.pop_front();
-                }
-                {
-                    is_first_nmea = false;
-                }
-            }
-        }
-
-
         if (imu_deque.empty())
         {
             return false;
@@ -405,10 +351,6 @@ bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, que
             return false;
         }
 
-        if ((last_nmea_time < time_diff_nmea_local + imu_first_time + lidar_time_inte) && NMEA_ENABLE)
-        {
-            return false;
-        }
 
         if (last_timestamp_imu < imu_first_time + lidar_time_inte)
         {
@@ -459,20 +401,6 @@ bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, que
                         return false;
                     }
                 }
-                if (!nmea_meas_buf.empty())
-                {
-                    double front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec(); // take time
-                    while (front_nmea_ts < imu_first_time + lidar_time_inte + time_diff_nmea_local)
-                    {
-                        nmea_meas_buf.pop();
-                        if(nmea_meas_buf.empty()) break;
-                        front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec(); // take time
-                    }
-                    if (meas.imu.empty())
-                    {
-                        return false;
-                    }
-                }
             }
             imu_pushed = true;
         }
@@ -516,26 +444,6 @@ bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, que
             //     }
             // }
         }
-        if (NMEA_ENABLE)
-        {
-            if (!nmea_meas_buf.empty()) // or can wait for a short time?
-            {
-                double front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec(); // take time
-                while (front_nmea_ts - imu_first_time < time_diff_nmea_local + lidar_time_inte) 
-                {
-                    nmea_msg.push(nmea_meas_buf.front());
-                    nmea_meas_buf.pop();
-                    if (nmea_meas_buf.empty()) break;
-                    front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec();
-                }
-
-                if (!nmea_msg.empty())
-                {
-                    imu_pushed = false;
-                    return true;
-                }
-            }
-        }        
         imu_pushed = false;
         return true;
     }
@@ -629,37 +537,6 @@ bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, que
                 //         return false;
                 //     }
                 // }
-            }
-            if (NMEA_ENABLE)
-            {
-                if (!nmea_meas_buf.empty()) // or can wait for a short time?
-                {
-                    double front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec();
-                    while (front_nmea_ts < meas.lidar_beg_time + time_diff_nmea_local) // 0.05
-                    {
-                        ROS_WARN("throw nmea, only should happen at the beginning 542");
-                        nmea_meas_buf.pop();
-                        if (nmea_meas_buf.empty()) break;
-                        front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec();
-                    }
-                    if (!nmea_meas_buf.empty())
-                    {
-                    while ((!lose_lid && (front_nmea_ts <= lidar_end_time + time_diff_nmea_local)) || (lose_lid && (front_nmea_ts <= meas.lidar_beg_time + time_diff_nmea_local + lidar_time_inte) ))
-                    {
-                        nmea_msg.push(nmea_meas_buf.front());
-                        nmea_meas_buf.pop();
-                        if (nmea_meas_buf.empty()) break;
-                        front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec();
-                    }
-                    if (!nmea_msg.empty())
-                    {
-                        time_buffer.pop_front();
-                        lidar_buffer.pop_front();
-                        lidar_pushed = false;
-                        return true;
-                    }
-                    }
-                }
             }
             time_buffer.pop_front();
             lidar_buffer.pop_front();
@@ -772,19 +649,6 @@ bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, que
                     }
                 }
             }
-            if (NMEA_ENABLE)
-            {
-                if (!nmea_meas_buf.empty())
-                {
-                    double front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec(); 
-                    while (front_nmea_ts < lidar_end_time + time_diff_nmea_local)
-                    {
-                        nmea_meas_buf.pop();
-                        if(nmea_meas_buf.empty()) break;
-                        front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec(); // take time
-                    }
-                }
-            }
         }
         imu_pushed = true;
     }
@@ -822,19 +686,6 @@ bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, que
                 }
             }
 
-            if (NMEA_ENABLE)
-            {
-                if (!nmea_meas_buf.empty())
-                {
-                    double front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec(); // take time
-                    while (front_nmea_ts < meas.lidar_beg_time + lidar_time_inte + time_diff_nmea_local)
-                    {
-                        nmea_meas_buf.pop();
-                        if(nmea_meas_buf.empty()) break;
-                        front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec(); // take time
-                    }
-                }
-            }
         }
 
         imu_pushed = true;
@@ -862,29 +713,6 @@ bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, que
             }
         }
     }
-    if (NMEA_ENABLE)
-    {
-        if (!nmea_meas_buf.empty()) // or can wait for a short time?
-        {
-            double front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec(); // take time
-            while ((!lose_lid && (front_nmea_ts < lidar_end_time + time_diff_nmea_local)) || (lose_lid && (front_nmea_ts < meas.lidar_beg_time + time_diff_nmea_local + lidar_time_inte) )) 
-            {
-                nmea_msg.push(nmea_meas_buf.front());
-                nmea_meas_buf.pop();
-                if (nmea_meas_buf.empty()) break;
-                front_nmea_ts = nmea_meas_buf.front()->header.stamp.toSec();
-            }
-            if (!nmea_msg.empty())
-            {
-                time_buffer.pop_front();
-                lidar_buffer.pop_front();
-                lidar_pushed = false;
-                imu_pushed = false;
-                return true;
-            }
-        }
-    }
-
     lidar_buffer.pop_front();
     time_buffer.pop_front();
     lidar_pushed = false;
@@ -892,4 +720,3 @@ bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg, que
     return true;
     }
 }
-

@@ -44,16 +44,16 @@ gnss:
     ephem_from_rinex: false            # true: read ephem from rinex. false: get ephem from rosbag
     ephem_file_name: " "
     obs_from_rinex: false              # true: read gnss obs (e.g., pseudo range, doppler, carrier-phase) from rinex. false: get obs from rosbag
-    pvt_is_gt: true            # true: the rtk (ground truth) is solved online and saved in /ublox_driver/receiver_pvt topic. false: read rtk from local file  
-    gt_file_name: " "
-    gt_file_type: 1                      # 1: livox, 2: urban, 3: m2dgr
+    pvt_is_gt: true           # false: load ground truth from gt_file_name
+    gt_file_name: "/media/psf/Downloads/20260508_gt.txt"
+    gt_file_type: 4            # 1: livox, 2: urban, 3: m2dgr, 4: Inertial Explorer
     outlier_rejection: true            # true: use robust function for gnss factors
     psr_dopp_weight: 1 # 10
     cp_weight: 10 
     # Float RTK: base epochs must use the same GPST seconds as rover observations.
-    use_double_differences: false
-    use_dd_pseudorange: true      # add primary-band code DD factors
-    use_dd_carrier: true                # add carrier DD factors and ambiguities
+    use_double_differences: true
+    use_dd_pseudorange: false       # add primary-band code DD factors after NLOS rejection
+    # use_dd_carrier: true                # add carrier DD factors and ambiguities
     use_secondary: true                # GPS L2, Galileo E5b, BeiDou B2
     use_l5: true                       # add GPS L5/Galileo E5a/BeiDou B2a carrier DD factors
     # RINEX 3.02 file, ZIP archive, or directory. This directory contains two
@@ -74,7 +74,7 @@ gnss:
     enable_integer_fixing: false
     # This dataset normally has three stable integer-compatible DD arcs after
     # elevation filtering; covariance and ratio gates still protect the fix.
-    lambda_min_ambiguities: 3
+    lambda_min_ambiguities: 5
     # The minimum number of epochs to hold a fixed ambiguity before releasing it.
     lambda_min_lock_epochs: 10
     # The minimum ratio of the best to second-best integer solution.
@@ -82,7 +82,7 @@ gnss:
     # The maximum normalized standard deviation of the fixed integer solution.
     lambda_max_std_cycles: 0.3
     # The minimum fraction of ambiguities that must be fixed to accept a solution.
-    lambda_min_fix_fraction: 0.3
+    lambda_min_fix_fraction: 0.7
     # The maximum fraction of ambiguities that can be fixed to accept a solution.
     lambda_postfix_cost_tolerance: 0.1
 
@@ -158,6 +158,15 @@ gnss:
     outlier_thres: 1 # 1                # parameter for robust function of GNSS factors
     outlier_thres_init: 10 # 10         # parameter for robust fucntion of initial GNSS factors
     window_size: 10 # <= 10             # window size of GNSS observations used for intialization
+    # Delay global alignment until the urban trajectory provides observable yaw.
+    alignment_min_displacement_m: 20.0
+    # Reject SPP/local trajectory fits contaminated by severe multipath.
+    alignment_max_rmse_m: 10.0
+    # P(0) is initialized as ENU-to-ECEF times yaw. Gravity makes map tilt
+    # known much more accurately than heading, so constrain roll/pitch tightly.
+    alignment_roll_pitch_prior_deg: 1.0
+    alignment_yaw_prior_deg: 5.0
+    alignment_anchor_prior_m: 5.0
     prior_noise: 1000 # 100             # factor cov for initial factors
     marg_noise: 0.1                     # factor cov for marginalized factors
     odo_noise: 0.1 # 0.1 10                # factor cov for LiDAR-Inertial factors
