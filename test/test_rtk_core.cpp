@@ -223,6 +223,28 @@ TEST(GlobalAlignment, RejectsUnobservableMotionAndBadFits)
       moving, corrupted_ecef, 20.0, 2.0, result));
 }
 
+TEST(GlobalAlignment, AcceptsLoopBackTrajectoryWithObservableSpan)
+{
+  const Eigen::Vector3d anchor(-2410321.0, 5386780.0, 2411319.0);
+  const double yaw = 0.7;
+  const Eigen::Matrix3d rotation =
+      gnss_comm::ecef2rotation(anchor) *
+      Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).matrix();
+  // The last point returns to the first, but the trajectory has a 40 m span.
+  const std::vector<Eigen::Vector3d> local = {
+      {0.0, 0.0, 0.0}, {40.0, 0.0, 0.0}, {40.0, 30.0, 0.0},
+      {0.0, 30.0, 0.0}, {0.0, 0.0, 0.0}};
+  std::vector<Eigen::Vector3d> ecef;
+  for (const auto &point : local) ecef.push_back(anchor + rotation * point);
+
+  ligo::GlobalAlignmentResult result;
+  ASSERT_TRUE(ligo::estimateYawOnlyGlobalAlignment(
+      local, ecef, 20.0, 0.01, result));
+  EXPECT_NEAR(result.displacement_m, 50.0, 1.0e-9);
+  EXPECT_NEAR(result.traveled_distance_m, 140.0, 1.0e-9);
+  EXPECT_NEAR(result.yaw_rad, yaw, 1.0e-5);
+}
+
 TEST(DoubleDiffCarrierFactor, EcefFactorHasCorrectResidualAndJacobians)
 {
   const FactorFixture data;

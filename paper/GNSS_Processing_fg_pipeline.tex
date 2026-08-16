@@ -11,7 +11,7 @@
 
 \title{GNSS\_Processing\_fg Processing Pipeline}
 \author{LIGO GNSS Pipeline Summary}
-\date{2 August 2026}
+\date{16 August 2026}
 
 \begin{document}
 \maketitle
@@ -24,6 +24,10 @@ carrier observations, and the GTSAM/iSAM2 graph.  It first initializes the
 local-to-ECEF relationship and then incrementally adds measurement and motion
 factors, optimizes the float state, optionally fixes carrier ambiguities, and
 exports the optimized navigation state.
+
+The executable now has one satellite-navigation path: raw GNSS/PVT processing.
+The former NMEA/PPP factor graph, callbacks, buffers, parameters, and factor
+files have been removed.
 
 The primary entry points are \code{processGNSS()}, which validates and buffers
 observations, and \code{Evaluate()}, which constructs and optimizes the graph
@@ -45,13 +49,13 @@ rover observations + ephemerides + LiDAR/IMU state
               |                      |
          GNSSLIAlign()             Evaluate()
               |                      |
-       coarse ECEF position    initialize graph values
-       and local/ECEF align          |
+     motion-gated PVT/SPP      initialize graph values
+     yaw-only local/ECEF align       |
               |                 AddFactor()
               |                      |
               |       +--------------+----------------+
               |       |       |       |       |        |
-              |     P/D    clocks   motion  carrier   DD multi-frequency
+              |     P/D    clocks   motion  carrier   NLOS-filtered DD
               |       |       |       |       |        |
               +-------+-------+-------+-------+--------+
                                       |
@@ -72,7 +76,8 @@ rover observations + ephemerides + LiDAR/IMU state
 
 The processor consumes rover pseudorange, Doppler, carrier phase, uncertainty,
 and LLI observations; broadcast ephemerides and ionosphere parameters; the
-current LiDAR/IMU state and preintegration result; and, optionally, a local
+current LiDAR/IMU state and preintegration result; synchronized receiver PVT
+when configured for initialization/ground truth; and, optionally, a local
 RINEX 3.x base observation file, ZIP archive, or directory.
 
 \begin{center}
@@ -99,18 +104,38 @@ $n_j$ & scalar in metres & One reference/subject/band ambiguity arc \\
 quality checks, associate ephemerides, and maintain Hatch-smoothed
 pseudorange.  Before initialization, epochs with fewer than four valid
 satellites are rejected.  Valid GNSS data and simultaneous local pose and
-velocity are stored in a \code{WINDOW_SIZE+1} initialization window.
+velocity are stored in a configurable window bounded by
+\code{GNSS_ALIGNMENT_WINDOW_MAX+1} epochs.
 
 \code{GNSSLIAlign()} requires a complete and temporally continuous window.
-Coarse single-point localization estimates ECEF position and constellation
-clock bias.  With little local motion, the coarse ECEF point and an ENU
-rotation initialize the alignment.  With sufficient motion, coarse ECEF
-positions across the window are aligned to the local trajectory.  Failed
-localization, excessive time gaps, or failed alignment postpone
+When \code{use_motion_gated_global_alignment} is enabled, both the maximum
+horizontal span between trajectory points and the accumulated horizontal
+distance must exceed \code{alignment_min_displacement_m}; unlike an endpoint
+test, this accepts observable loop-back motion.  An intermediate-excitation
+window that fails either gate advances by one epoch, while a genuinely
+low-excitation window uses the coarse ENU-anchor fallback.  Disabling the flag
+selects that coarse fallback directly without waiting for motion.  For each
+retained epoch, the global point comes either from a nearest
+PVT sample (within 0.15~s when \code{alignment_use_pvt} is enabled) or from
+independent per-epoch coarse single-point localization.  The local and ECEF trajectories are then
+fit with a gravity-preserving yaw-only transform.  The fit must satisfy both
+the displacement and \code{alignment_max_rmse_m} gates.  Time discontinuity,
+missing PVT/SPP data, insufficient excitation, or excessive RMSE postpones
 initialization rather than seeding an invalid graph.
 
+Yaw-only initialization is intentional for predominantly planar urban motion:
+the horizontal trajectory strongly observes heading, whereas freely fitting
+roll and pitch can turn GNSS height/multipath error into a tilted LiDAR map.
+Roll and pitch come from the IMU/gravity initialization, but $P_0$ remains a
+three-degree-of-freedom graph variable with separate roll/pitch and yaw prior
+sigmas.  Thus small corrections are possible without an unconstrained 3D
+trajectory fit.
+
 \code{SetInit()} inserts priors for navigation, alignment, clocks, drift,
-biases, and gravity.  An initial iSAM2 update completes initialization.
+biases, and gravity.  $P_0$ receives the diagonal
+\code{alignment_roll_pitch_prior_deg}/\code{alignment_yaw_prior_deg} prior and
+$E_0$ receives \code{alignment_anchor_prior_m}.  An initial iSAM2 update
+completes initialization.
 
 \section{Per-epoch factor construction}
 
@@ -159,15 +184,26 @@ The time system is normalized to GPST, and duplicate tracking codes at the
 same satellite/frequency are collapsed.  Since SSI is signal strength rather
 than phase uncertainty, \code{base_carrier_std_cycles} supplies the assumed
 standard deviation.  Multiple files must report a consistent ECEF antenna
-coordinate.  The configured HKSC archives contain observations from 21 March
-2025, irrespective of the enclosing directory's 2026 name.
+coordinate.  The HKSC archive selected by \code{avia.yaml} contains
+observations covering the 17 March 2025 rover bag, irrespective of the
+enclosing directory's 2026 name.
 
-\subsection{Double-difference construction}
+\subsection{NLOS selection and double-difference construction}
 
 The nearest base epoch must satisfy \code{base_epoch_tolerance}.  Rover and
 base records are matched by satellite and physical frequency, then grouped by
 constellation and signal band.  A reference satellite is selected separately
-for each group.  With subject $s$ and reference $q$, the carrier measurement is
+for each group.
+
+Before reference or subject selection, the LiDAR voxel map tests the line of
+sight of every valid satellite using a finite cylinder with configurable
+range, radius, axial-bin length, minimum range, and point-density threshold.
+A blocked satellite is excluded as a complete satellite, so none of its
+frequencies can become either a DD reference or subject.  The stored NLOS
+classification also drives the RViz blocked-ray visualization and
+\code{[RTK-NLOS]} diagnostics.
+
+With subject $s$ and reference $q$, the carrier measurement is
 
 \begin{equation}
   \Delta\nabla L =
@@ -184,6 +220,21 @@ and the geometric term is
 
 The factor residual is $e_{DD}=\Delta\nabla\rho+n_j-\Delta\nabla L$.
 Local-frame and direct-ECEF variants provide analytical Jacobians.
+
+When \code{use_dd_pseudorange} is true, primary-band code observations that
+survive the same NLOS and rover/base matching gates form
+
+\begin{equation}
+  \Delta\nabla P =
+  (P_r^s-P_b^s)-(P_r^q-P_b^q).
+\end{equation}
+
+The lowest-variance primary code in each constellation is the code reference.
+The factor has no ambiguity state, uses
+\code{double_difference_pseudorange_sigma}, and is protected by a Cauchy
+kernel.  Local-frame and direct-ECEF variants include the antenna lever arm;
+the local form also differentiates through $E_0$ and $P_0$.  Setting the flag
+false leaves carrier DD processing unchanged.
 
 Each ambiguity identity contains its reference satellite, subject satellite,
 and band.  L1 and L5 therefore use independent wavelengths, reference
@@ -226,6 +277,12 @@ are pruned consistently.  After optional integer fixing,
 \code{updateStateFromEstimate()} copies optimized attitude, position,
 velocity, biases, and gravity to the external state.
 
+The state CSV additionally records the current alignment anchor $E_0$ and
+quaternion $P_0$, allowing the plotting tool to show their position and Euler
+angle evolution.  The plotting tool emits four separate figures for 2D
+trajectory comparison, translational state, velocity, and Euler-angle state;
+ground truth is overlaid when supplied.
+
 Missing base epochs, unavailable covariance, or failed integer validation
 disable only the optional fixed/DD update; the float GNSS/LiDAR/IMU graph can
 continue.  \code{Reset()} clears all buffers, histories, ambiguity arcs,
@@ -240,13 +297,15 @@ iSAM2 instance.
 Parameter & Default & Effect \\
 \midrule
 \code{use_double_differences} & true & Enable base-station RTK factors \\
+\code{use_dd_pseudorange} & false & Add primary-code DD after NLOS selection \\
 \code{use_secondary} & true & Add GPS L2/Galileo E5b/BeiDou B2 \\
 \code{use_l5} & true & Add supported L5/E5a/B2a carriers \\
 \code{base_station_file} & HKSC directory & RINEX file, ZIP, or directory \\
 \code{base_epoch_tolerance} & 0.05 s & Rover/base synchronization gate \\
 \code{rtk_ambiguity_gap_tolerance} & 1.5 s & Continuity gate for 1 Hz base epochs \\
 \code{base_carrier_std_cycles} & 0.01 cycles & Assumed RINEX phase uncertainty \\
-\code{double_difference_sigma} & 0.02 m & DD factor standard deviation \\
+\code{double_difference_sigma_floor} & 0.003 m & Carrier DD modelling floor \\
+\code{double_difference_pseudorange_sigma} & 2.0 m & Robust code-DD sigma \\
 \code{ambiguity_prior_sigma} & 100 m & Initial float ambiguity prior \\
 \code{enable_integer_fixing} & true & Enable LAMBDA and fix-and-hold \\
 \code{lambda_min_ambiguities} & 3 & Dataset partial-fix subset \\
@@ -256,11 +315,23 @@ Parameter & Default & Effect \\
 \code{fixed_ambiguity_sigma_cycles} & 0.001 & Integer-prior sigma \\
 \code{rtk_debug} & true & Structured DD/float/LAMBDA logging \\
 \code{rtk_debug_epoch_interval} & 10 & Repeated diagnostic period in epochs \\
+\code{window_size} & 2 & Initialization epochs, maximum 200 \\
+\code{use_motion_gated_global_alignment} & true & Enable motion gates and trajectory-yaw fit \\
+\code{alignment_min_displacement_m} & 20 m & Horizontal observability gate \\
+\code{alignment_max_rmse_m} & 10 m & Trajectory-fit rejection gate \\
+\code{alignment_use_pvt} & false & Use synchronized PVT instead of SPP for fitting \\
+\code{alignment_roll_pitch_prior_deg} & 1 deg & $P_0$ roll/pitch prior sigma \\
+\code{alignment_yaw_prior_deg} & 5 deg & $P_0$ yaw prior sigma \\
+\code{alignment_anchor_prior_m} & 5 m & $E_0$ prior sigma \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-\section{Interpreting RTK diagnostics (2 August 2026)}
+These are loader defaults.  The tested \code{avia.yaml} overrides the window
+to 200 epochs, enables PVT-assisted alignment, and uses 0.1-degree
+roll/pitch, 0.5-degree yaw, and 0.2-metre anchor priors for the urban bag.
+
+\section{Interpreting RTK diagnostics}
 
 The runtime separates three milestones.  \code{[RTK-DD]} confirms that a base
 epoch was synchronized and that DD carrier factors entered the graph; explicit
@@ -283,29 +354,31 @@ had standard deviations of roughly 0.85--1.41 cycles, so the conservative
 
 Primary, GPS L2/Galileo E5b/BeiDou B2, and L5 are used in the synchronized
 base/rover DD path and joint LAMBDA resolution.
-The existing pseudorange/Doppler and rover-only time-differenced paths remain
-on their primary frequency.  Raw per-frequency integer ambiguities are kept;
+The existing absolute pseudorange/Doppler and rover-only time-differenced paths
+remain on their primary frequency.  Optional pseudorange DD also uses the
+primary band.  Raw per-frequency integer ambiguities are kept;
 no ionosphere-free combination is formed because its combined ambiguity is
 not a direct integer in cycles.  GLONASS remains L1-only in this mapping.
 
 \section{Verification status}
 
-The Release executable builds and links successfully.  Eight RTK core tests
-verify both DD factor variants and all analytical Jacobians, multi-frequency
-selection, LLI masking, RTK arc continuity,
-LAMBDA against exhaustive integer search, translation invariance, and invalid
-inputs.  Two base-reader tests verify a compact dual-frequency RINEX 3.02
-fixture and direct loading of both actual HKSC ZIP archives with
-consecutive-hour aggregation.  Further diagnostics print GPS, GLONASS,
-Galileo, and BeiDou frequency counts and scan the rover bag.  The synchronized
-inputs yield 304 matched epochs, 4449 matched carriers, and 3011 potential DD
-factors.  The latest result is fifteen passing LIGO test cases; the catkin
-collector reports 30 tests, zero errors, zero failures, and zero skipped tests.
+The \code{ligo_mapping} executable builds and links successfully after NMEA
+removal.  The current RTK core suite contains 25 passing tests across nine
+suites.  It covers carrier and pseudorange DD residuals/Jacobians, yaw-only
+global alignment and rejection gates, multi-frequency signal selection,
+GLONASS channel handling, LLI masking and arc continuity, propagated DD noise,
+hierarchical ambiguity constraints, LAMBDA search/translation invariance, and
+satellite line-of-sight visualization.  Base-reader tests separately exercise
+RINEX ingestion and epoch handling.
 
-The real rover bag contains no L5 observations.  Its LiDAR topic also uses
-\code{livox_ros_driver2/CustomMsg}, while this executable expects
-\code{livox_ros_driver/CustomMsg}; therefore a driver adapter remains necessary
-before a complete live factor-graph replay can evaluate positioning accuracy
-and ambiguity-fix convergence.
+The Avia replay used
+\code{/media/psf/Downloads/2025-03-17-15-11-46.bag}.  With a 201-epoch window,
+PVT-assisted initialization was accepted after 20.017~m of motion at
+$-79.495^\circ$ yaw and 0.511~m fit RMSE.  Tight urban alignment priors reduced
+the measured $E_0$ drift over the following 16.4~s from 45.20~m to 0.089~m.
+Carrier DD factors were synchronized with the HKSC base data and blocked
+satellites were excluded before DD selection.  In the tested Avia
+configuration \code{use_dd_pseudorange} remains false, so the implemented code
+DD path is available but was not active in that replay.
 
 \end{document}

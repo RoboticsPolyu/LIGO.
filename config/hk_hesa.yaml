@@ -159,6 +159,7 @@ gnss:
     outlier_thres_init: 10 # 10         # parameter for robust fucntion of initial GNSS factors
     window_size: 10 # <= 10             # window size of GNSS observations used for intialization
     # Delay global alignment until the urban trajectory provides observable yaw.
+    use_motion_gated_global_alignment: true
     alignment_min_displacement_m: 20.0
     # Reject SPP/local trajectory fits contaminated by severe multipath.
     alignment_max_rmse_m: 10.0

@@ -197,6 +197,7 @@ class GNSSProcess
   double alignment_roll_pitch_prior_deg = 1.0;
   double alignment_yaw_prior_deg = 5.0;
   double alignment_anchor_prior_m = 5.0;
+  bool use_motion_gated_global_alignment = true;
   bool alignment_use_pvt = false;
   
   /// Commit pending factors, enforce the fixed-lag window, and calculate an estimate.

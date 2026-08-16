@@ -195,6 +195,16 @@ void GNSSProcess::Reset()
     gnss_meas_buf[i].swap(empty_vec_o);
     gnss_ephem_buf[i].swap(empty_vec_e);
   }
+  // PVT samples participate in lower_bound-based timestamp matching during
+  // alignment. They must not survive a replay/reset: appending an earlier bag
+  // timestamp to the old data would make pvt_time unsorted and could select a
+  // stale position. File-backed GT is loaded after construction/reset.
+  pvt_time.clear();
+  pvt_holder.clear();
+  diff_holder.clear();
+  float_holder.clear();
+  first_lla_pvt.setZero();
+  first_xyz_ecef_pvt.setZero();
   p_assign->change_ext = 1;
   std::map<uint32_t, uint32_t> empty_map_t;
   std::map<uint32_t, double> empty_map_st;
@@ -273,6 +283,16 @@ void GNSSProcess::inputIonoParams(double ts, const std::vector<double> &iono_par
 
 void GNSSProcess::inputpvt(double ts, double lat, double lon, double alt, int float_sol, int diff_sol) 
 {
+  if (!pvt_time.empty() && ts < pvt_time.back())
+  {
+    ROS_WARN_STREAM("PVT timestamp moved backward from " << pvt_time.back()
+                    << " to " << ts
+                    << "; clearing the alignment PVT buffer");
+    pvt_time.clear();
+    pvt_holder.clear();
+    diff_holder.clear();
+    float_holder.clear();
+  }
   Eigen::Vector3d lla;
   lla << lat, lon, alt;
   if (pvt_time.empty())
@@ -503,11 +523,14 @@ void GNSSProcess::runISAM2opt(void) //
   }
   p_assign->isamCurrentEstimate = p_assign->isam.calculateEstimate();
 
-  if (p_assign->isamCurrentEstimate.exists(E(0)))
+  const bool check_state_epoch =
+      rtk_debug_epoch_interval <= 1 ||
+      frame_num % static_cast<size_t>(rtk_debug_epoch_interval) == 0;
+  if (check_state_epoch && p_assign->isamCurrentEstimate.exists(E(0)))
   {
     const auto anchor = p_assign->isamCurrentEstimate.at<gtsam::Vector3>(E(0));
     ROS_INFO_STREAM(std::fixed << std::setprecision(7)
-                    << "[Check State] Rover Initial Position E(0) = ["
+                    << "[Check-State] Rover Initial Position E(0) = ["
                     << anchor.x() << ", "
                     << anchor.y() << ", "
                     << anchor.z() << "]");
@@ -562,13 +585,32 @@ bool GNSSProcess::GNSSLIAlign()
     }
   }
 
-  const double initialization_displacement =
-      (pos_window[wind_size] - pos_window[0]).head<2>().norm();
-  if (initialization_displacement < alignment_min_displacement_m)
+  double initialization_span = 0.0;
+  double initialization_traveled_distance = 0.0;
+  for (uint32_t i = 1; i <= wind_size; ++i)
+  {
+    initialization_traveled_distance +=
+        (pos_window[i] - pos_window[i - 1]).head<2>().norm();
+    for (uint32_t j = 0; j < i; ++j)
+      initialization_span = std::max(
+          initialization_span,
+          (pos_window[i] - pos_window[j]).head<2>().norm());
+  }
+
+  // Preserve a coarse-anchor fallback for genuinely low-excitation windows.
+  // Previously this branch followed a >=20 m gate and then required <10 m,
+  // which made it unreachable.
+  constexpr double kLowExcitationSpanM = 10.0;
+  const bool low_excitation = !use_motion_gated_global_alignment ||
+                              initialization_span < kLowExcitationSpanM;
+  if (use_motion_gated_global_alignment && !low_excitation &&
+      (initialization_span < alignment_min_displacement_m ||
+       initialization_traveled_distance < alignment_min_displacement_m))
   {
     ROS_INFO_STREAM_THROTTLE(
-        5.0, "[GNSS-ALIGN] waiting for horizontal motion: displacement="
-                 << initialization_displacement << " m, required="
+        5.0, "[GNSS-ALIGN] waiting for observable horizontal motion: span="
+                 << initialization_span << " m, traveled="
+                 << initialization_traveled_distance << " m, required="
                  << alignment_min_displacement_m << " m");
     shiftInitializationWindow(1);
     return false;
@@ -576,10 +618,11 @@ bool GNSSProcess::GNSSLIAlign()
 
   std::vector<std::vector<ObsPtr>> curr_gnss_meas_buf;
   std::vector<std::vector<EphemBasePtr>> curr_gnss_ephem_buf;
-  if ((pos_window[wind_size] - pos_window[0]).norm() < 10.0) // && pos_window[0].norm() < 10.0) 
+  if (low_excitation)
   {
     // Low-excitation initialization: use coarse SPP for the ECEF anchor and
-    // the conventional ENU rotation because trajectory alignment is weak.
+    // the conventional ENU rotation because trajectory alignment is weak, or
+    // because motion-gated global alignment was disabled in the configuration.
     for (uint32_t i = 0; i < (wind_size+1); ++i)
     {
         curr_gnss_meas_buf.push_back(gnss_meas_buf[i]);
@@ -632,7 +675,14 @@ bool GNSSProcess::GNSSLIAlign()
         gnss_ephem_buf[frame_count].swap(empty_vec_e);
         return false;
       }
-      anc_local = pos_window[0] - rot_window[0] * Tex_imu_r; // [wind_size]; // ? 
+      // pos_window contains antenna positions. Treat the coarse SPP position
+      // as the ECEF position of their mean and keep the same zero local-origin
+      // convention used by trajectory alignment.
+      Eigen::Vector3d mean_antenna_position = Eigen::Vector3d::Zero();
+      for (uint32_t i = 0; i <= wind_size; ++i)
+        mean_antenna_position += pos_window[i];
+      mean_antenna_position /= static_cast<double>(wind_size + 1);
+      anc_local.setZero();
       yaw_enu_local = 0.0; // -2418165.665753, 5385967.410215, 2405315.115443; // 
       para_rcv_ddt[0] = 0.0; // 128.0;
       // rough_xyz = rough_xyzt.head<3>();
@@ -652,11 +702,11 @@ bool GNSSProcess::GNSSLIAlign()
       //     rough_xyz = rough_xyzt.head<3>();
       //   }
       // }
-      anc_ecef = rough_xyzt.head<3>(); // - anc_local; << -2418181.50, 5385962.29, 2405305.18;
+      anc_ecef = rough_xyzt.head<3>();
       R_ecef_enu = ecef2rotation(anc_ecef); // * Eigen::AngleAxisd(yaw_enu_local, Eigen::Vector3d::UnitZ()).matrix(); // * yawAngle; // * pitchAngle * rollAngle; //<< 0.772234, 0.501306, -0.390316,
                       // 0.047633, 0.566933, 0.822386,
                       // 0.633550, -0.653666, 0.413926; //
-      anc_ecef -= R_ecef_enu * anc_local; // anc_local too large: need initialize yaw
+      anc_ecef -= R_ecef_enu * mean_antenna_position;
       // R_ecef_enu = ecef2rotation(anc_ecef); // * Eigen::AngleAxisd(yaw_enu_local, Eigen::Vector3d::UnitZ()).matrix(); // * yawAngle; // * pitchAngle * rollAngle; //<< 0.772234, 0.501306, -0.390316,
       para_rcv_dt[4*wind_size] = rough_xyzt(3+dt_idx);
     }
@@ -705,7 +755,13 @@ bool GNSSProcess::GNSSLIAlign()
         continue;
       }
 
-      GNSSLIInitializer gnss_li_initializer(curr_gnss_meas_buf, curr_gnss_ephem_buf, p_assign->latest_gnss_iono_params);
+      // Each ECEF trajectory point must represent this epoch. Passing the
+      // growing curr_* prefix made point i a batch solution of epochs [0, i],
+      // so the two trajectories did not contain time-corresponding points.
+      const std::vector<std::vector<ObsPtr>> epoch_meas{gnss_meas_buf[i]};
+      const std::vector<std::vector<EphemBasePtr>> epoch_ephem{gnss_ephem_buf[i]};
+      GNSSLIInitializer gnss_li_initializer(
+          epoch_meas, epoch_ephem, p_assign->latest_gnss_iono_params);
 
       // 1. get a rough global location
       Eigen::Matrix<double, 7, 1> rough_xyzt;
@@ -773,7 +829,8 @@ bool GNSSProcess::GNSSLIAlign()
     {
       ROS_WARN_STREAM_THROTTLE(
           5.0, "[GNSS-ALIGN] rejected yaw-only trajectory alignment: "
-                   "displacement=" << alignment.displacement_m
+                   "span=" << alignment.displacement_m
+                << " m, traveled=" << alignment.traveled_distance_m
                 << " m, rmse=" << alignment.rmse_m
                 << " m, maximum_rmse=" << alignment_max_rmse_m << " m");
       shiftInitializationWindow(1);
@@ -786,7 +843,8 @@ bool GNSSProcess::GNSSLIAlign()
     R_ecef_enu = alignment.ecef_from_local;
     ROS_INFO_STREAM("[GNSS-ALIGN] accepted yaw-only alignment: yaw="
                     << yaw_enu_local * 180.0 / M_PI
-                    << " deg, displacement=" << alignment.displacement_m
+                    << " deg, span=" << alignment.displacement_m
+                    << " m, traveled=" << alignment.traveled_distance_m
                     << " m, rmse=" << alignment.rmse_m << " m");
   }
     // Seed graph priors only after a valid anchor/alignment has been found.

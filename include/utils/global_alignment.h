@@ -17,7 +17,9 @@ struct GlobalAlignmentResult
   Eigen::Vector3d anchor_ecef = Eigen::Vector3d::Zero();
   double yaw_rad = 0.0;
   double rmse_m = std::numeric_limits<double>::infinity();
+  // Maximum horizontal separation between any two trajectory points.
   double displacement_m = 0.0;
+  double traveled_distance_m = 0.0;
 };
 
 // Gravity already fixes roll and pitch in the local estimator. Fit only the
@@ -38,9 +40,24 @@ inline bool estimateYawOnlyGlobalAlignment(
         !ecef_positions[index].allFinite())
       return false;
 
-  result.displacement_m =
-      (local_positions.back() - local_positions.front()).head<2>().norm();
-  if (result.displacement_m < minimum_displacement_m) return false;
+  result.displacement_m = 0.0;
+  result.traveled_distance_m = 0.0;
+  for (size_t index = 1; index < local_positions.size(); ++index)
+  {
+    result.traveled_distance_m +=
+        (local_positions[index] - local_positions[index - 1]).head<2>().norm();
+    for (size_t previous = 0; previous < index; ++previous)
+      result.displacement_m = std::max(
+          result.displacement_m,
+          (local_positions[index] - local_positions[previous]).head<2>().norm());
+  }
+  // Span rejects a stationary trajectory containing only small jitter, while
+  // traveled distance makes the intended motion requirement explicit. Unlike
+  // an endpoint check, both metrics remain meaningful when a trajectory loops
+  // back toward its starting point.
+  if (result.displacement_m < minimum_displacement_m ||
+      result.traveled_distance_m < minimum_displacement_m)
+    return false;
 
   Eigen::Vector3d local_mean = Eigen::Vector3d::Zero();
   Eigen::Vector3d ecef_mean = Eigen::Vector3d::Zero();

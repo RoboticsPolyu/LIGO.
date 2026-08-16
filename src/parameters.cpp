@@ -321,6 +321,8 @@ void readParameters(ros::NodeHandle &nh)
                          p_gnss->alignment_yaw_prior_deg, 5.0);
         nh.param<double>("gnss/alignment_anchor_prior_m",
                          p_gnss->alignment_anchor_prior_m, 5.0);
+        nh.param<bool>("gnss/use_motion_gated_global_alignment",
+                       p_gnss->use_motion_gated_global_alignment, true);
         nh.param<bool>("gnss/alignment_use_pvt",
                        p_gnss->alignment_use_pvt, false);
         p_gnss->p_assign->initNoises();

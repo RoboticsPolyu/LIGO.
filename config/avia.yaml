@@ -118,6 +118,9 @@ gnss:
     outlier_thres_init: 10 # 10         # parameter for robust fucntion of initial GNSS factors
     # 201 epochs at 10 Hz provide about 20 seconds of motion for robust yaw.
     window_size: 200
+    # true: require observable motion and estimate the global yaw from the
+    # local/PVT trajectories; false: initialize directly from a coarse ENU anchor.
+    use_motion_gated_global_alignment: true
     alignment_min_displacement_m: 20.0
     alignment_max_rmse_m: 10.0
     # PVT-backed initialization is substantially more reliable than the
