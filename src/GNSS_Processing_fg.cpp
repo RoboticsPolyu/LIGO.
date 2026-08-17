@@ -468,6 +468,9 @@ void GNSSProcess::processGNSS(const std::vector<ObsPtr> &gnss_meas, state_output
 
 void GNSSProcess::runISAM2opt(void) //
 {
+  // factor_id_frame stores the iSAM2 slot numbers owned by each GNSS frame.
+  // Removing exactly those slots keeps the graph bounded without rebuilding
+  // the still-active portion of the trajectory.
   gtsam::FactorIndices delete_factor;
   gtsam::FactorIndices().swap(delete_factor);
 
@@ -522,6 +525,10 @@ void GNSSProcess::runISAM2opt(void) //
     p_assign->isam.update();
   }
   p_assign->isamCurrentEstimate = p_assign->isam.calculateEstimate();
+
+  // From this point onward initialEstimate is intentionally empty: all state
+  // reads must come from isamCurrentEstimate until the next epoch seeds new
+  // variables. Mixing the two containers would use stale linearization seeds.
 
   const bool check_state_epoch =
       rtk_debug_epoch_interval <= 1 ||
@@ -706,6 +713,9 @@ bool GNSSProcess::GNSSLIAlign()
       R_ecef_enu = ecef2rotation(anc_ecef); // * Eigen::AngleAxisd(yaw_enu_local, Eigen::Vector3d::UnitZ()).matrix(); // * yawAngle; // * pitchAngle * rollAngle; //<< 0.772234, 0.501306, -0.390316,
                       // 0.047633, 0.566933, 0.822386,
                       // 0.633550, -0.653666, 0.413926; //
+      // State positions live in the local map frame. Convert the coarse SPP
+      // antenna point into the translation E such that
+      //   p_ecef = E + R_ecef_local * p_local.
       anc_ecef -= R_ecef_enu * mean_antenna_position;
       // R_ecef_enu = ecef2rotation(anc_ecef); // * Eigen::AngleAxisd(yaw_enu_local, Eigen::Vector3d::UnitZ()).matrix(); // * yawAngle; // * pitchAngle * rollAngle; //<< 0.772234, 0.501306, -0.390316,
       para_rcv_dt[4*wind_size] = rough_xyzt(3+dt_idx);
@@ -729,6 +739,9 @@ bool GNSSProcess::GNSSLIAlign()
 
       if (alignment_use_pvt)
       {
+        // lower_bound requires monotonically increasing PVT time (enforced in
+        // inputpvt). Select the nearest sample, then reject rather than
+        // interpolate when the sensor streams differ by more than 150 ms.
         const double epoch_time = time2sec(gnss_meas_buf[i][0]->time);
         const auto upper = std::lower_bound(pvt_time.begin(), pvt_time.end(),
                                             epoch_time);
@@ -823,6 +836,9 @@ bool GNSSProcess::GNSSLIAlign()
       ecef_alignment_positions.push_back(pos_ecef_window[i]);
     }
     ligo::GlobalAlignmentResult alignment;
+    // Only yaw and translation are observable/reliable from the horizontal
+    // trajectory here. Roll and pitch remain tied to gravity instead of being
+    // fitted from noisy GNSS heights.
     if (!ligo::estimateYawOnlyGlobalAlignment(
             local_alignment_positions, ecef_alignment_positions,
             alignment_min_displacement_m, alignment_max_rmse_m, alignment))
@@ -982,6 +998,10 @@ bool GNSSProcess::Evaluate(state_output &state)
   double time_current = time2sec(gnss_meas_buf[0][0]->time);
   double delta_t = time_current - last_gnss_time;
 
+  // One GNSS epoch corresponds to one graph frame. LiDAR mode receives an
+  // already propagated local state; no-LiDAR mode instead consumes the IMU
+  // preintegration accumulated since last_gnss_time.
+
   gtsam::Rot3 rel_rot; // = gtsam::Rot3(pre_integration->delta_q);
   gtsam::Point3 rel_pos, pos, ba, bg, acc, omg;
   gtsam::Vector3 rel_vel, vel; 
@@ -1020,6 +1040,8 @@ bool GNSSProcess::Evaluate(state_output &state)
   if (AddFactor(rel_rot, rel_pos, rel_vel, state.gravity, delta_t, time_current, ba, bg, pos, vel, acc, omg, rot))
   {
     frame_num ++;
+    // Factor keys were created using the old frame_num. Increment before the
+    // update so runISAM2opt() treats that frame as the newest completed frame.
     // First update: obtain the float navigation and ambiguity solution.
     runISAM2opt();
     // Optional second update: validated integer priors immediately refine the
@@ -1285,6 +1307,10 @@ void GNSSProcess::addDoubleDifferenceFactors(
   }
   ++rtk_synchronized_epochs;
 
+  // Candidate is a rover-minus-base single difference for one satellite and
+  // one signal band. The later reference subtraction turns two Candidates
+  // into a clock-free carrier double difference.
+
   struct Candidate
   {
     size_t rover_index;
@@ -1423,6 +1449,9 @@ void GNSSProcess::addDoubleDifferenceFactors(
       }
       const uint8_t rover_lli = frequency_index < observation->LLI.size()
           ? observation->LLI[frequency_index] : 0U;
+      // Perform lock validation before candidates are visible to reference
+      // selection. A failed carrier therefore cannot influence either side of
+      // a DD factor in this epoch.
       if (rtkHalfCycleInvalid(rover_lli) ||
           rtkHalfCycleInvalid(base->loss_of_lock))
       {
@@ -1467,6 +1496,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
 
       const double wavelength = LIGHT_SPEED / normalized_frequency;
       const double base_wavelength = LIGHT_SPEED / base->frequency_hz;
+      // Convert phase standard deviations from cycles to metres independently
+      // because rover/base metadata may use slightly different frequencies.
       const double single_difference_variance_m2 =
           rtkSingleDifferenceVarianceMeters2(
               observation->cp_std[frequency_index], wavelength,
@@ -1513,6 +1544,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
   }
   else
   {
+    // A(frame) is local IMU position/velocity. Add the rotated antenna lever
+    // arm first, then apply the persistent local-to-ECEF transform P/E.
     const Eigen::Vector3d local =
         p_assign->initialEstimate.at<gtsam::Vector6>(A(frame_num)).head<3>() +
         rover_rotation * Tex_imu_r;
@@ -1567,6 +1600,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
       const double measured =
           (satellite.rover_pseudorange_m - satellite.base->pseudorange_m) -
           (reference.rover_pseudorange_m - reference.base->pseudorange_m);
+      // (Pr_s^r-Pr_s^b) - (Pr_ref^r-Pr_ref^b) removes receiver and satellite
+      // clock terms to first order; the factor evaluates the same four ranges.
       if (nolidar)
       {
         p_assign->gtSAMgraph.add(ligo::DoubleDiffPseudorangeFactorNolidar(
@@ -1602,6 +1637,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
             candidates[found->second].single_difference_variance_m2)
       reference_by_group[group] = index;
   }
+  // The minimum-variance choice above is only a fallback. Reusing last
+  // epoch's reference preserves the meaning of existing ambiguity keys.
   for (size_t index = 0; index < candidates.size(); ++index)
   {
     const ReferenceGroup group(candidates[index].system,
@@ -1726,6 +1763,9 @@ void GNSSProcess::addDoubleDifferenceFactors(
     const AmbiguityId ambiguity_id(
         reference_obs->sat, satellite_obs->sat,
         static_cast<uint8_t>(satellite.signal_band));
+    // Ambiguity identity includes the ordered reference/target pair and band.
+    // Changing any of them changes the integer definition and requires a new
+    // graph variable even if both physical satellites remain tracked.
     auto ambiguity = ambiguities_.find(ambiguity_id);
     const bool ambiguity_existed = ambiguity != ambiguities_.end();
     const bool satellite_lock_lost = satellite.rover_lock_lost;
@@ -1756,6 +1796,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
                          integer_compatible ? satellite.wavelength : 0.0,
                          1, false, 0}).first;
       const double initial_ambiguity = measured - geometry;
+      // Initialize in metres, matching DoubleDiffCarrierFactor. Wavelength is
+      // retained separately only for integer-domain LAMBDA conversion.
       p_assign->initialEstimate.insert(key, gtsam::Vector1(initial_ambiguity));
       p_assign->gtSAMgraph.add(gtsam::PriorFactor<gtsam::Vector1>(
           key, gtsam::Vector1(initial_ambiguity), ambiguity_prior_noise));
@@ -1822,6 +1864,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
     }
     else
     {
+      // This factor connects the persistent ECEF alignment (E/P), current
+      // local position A(frame), and this arc's float ambiguity n(k).
       p_assign->gtSAMgraph.add(ligo::DoubleDiffCarrierFactor(
           E(0), P(0), A(frame_num), ambiguity->second.key, antenna_offset,
           base_station_data_.ecefPosition(), satellite.satellite_ecef,
@@ -1998,6 +2042,9 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
         p_assign->isamCurrentEstimate.exists(ambiguity.key))
       eligible.push_back({entry.first, &ambiguity});
   }
+  // Eligibility deliberately combines arc continuity, a minimum lock age,
+  // integer-compatible wavelength, and presence in the latest float solution.
+  // Failing any gate leaves that ambiguity float without blocking stronger arcs.
   rtk_float_ambiguity_count = active_float;
   rtk_fixed_ambiguity_count = active_fixed;
 
@@ -2071,6 +2118,8 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
       }
       const Eigen::MatrixXd transform =
           ligo::wideLaneTransform(raw_keys.size(), transform_indices);
+      // T maps [N1,N2,...] to [N1-N2,...]. Apply the same linear transform to
+      // the full covariance so cross-satellite correlations reach LAMBDA.
       const Eigen::VectorXd lane_float = transform * raw_float;
       const Eigen::MatrixXd lane_covariance =
           transform * raw_covariance * transform.transpose();
@@ -2122,6 +2171,8 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
         fixed_wide_lanes_.insert({pair.primary->state->key,
                                   pair.secondary->state->key});
       }
+      // Commit accepted wide lanes before recomputing raw ambiguities. The
+      // second-stage covariance is therefore conditional on these constraints.
       p_assign->isam.update(p_assign->gtSAMgraph, gtsam::Values());
       p_assign->gtSAMgraph.resize(0);
       p_assign->isam.update();
@@ -2379,6 +2430,9 @@ bool GNSSProcess::AddFactor(gtsam::Rot3 rel_rot, gtsam::Point3 rel_pos, gtsam::V
   // sqrt_lidar.block<6, 6>(3, 3) *= 2;
   if (nolidar_cur && !nolidar) nolidar_cur = false;
   predictReceiverClock(delta_t, rcv_dt, rcv_ddt);
+  // B(frame) stores one range-equivalent clock bias per constellation;
+  // C(frame) stores their shared drift. rcv_sys later prevents DtDdtFactor
+  // from constraining constellations absent from this epoch.
 
   const std::vector<ObsPtr> &curr_obs = gnss_meas_buf[0];
   const std::vector<EphemBasePtr> &curr_ephem = gnss_ephem_buf[0];
@@ -2422,6 +2476,9 @@ bool GNSSProcess::AddFactor(gtsam::Rot3 rel_rot, gtsam::Point3 rel_pos, gtsam::V
           {
             if (it->first.timecur >= p_assign->sat_track_time[curr_obs[j]->sat])
             {
+            // sat_track_time is moved forward whenever preprocessing detects
+            // a broken carrier arc. Never pair the current phase across that
+            // boundary, even if an older sample remains in sat2cp.
             // if ((time_current - it->first.timecur) / gnss_sample_period <= p_assign->sat_track_status[curr_obs[best_sat]->sat] - p_assign->gnss_track_num_threshold &&
             // if ((time_current - it->first.timecur) / gnss_sample_period <= p_assign->sat_track_status[curr_obs[j]->sat]) //- p_assign->gnss_track_num_threshold)
             if (time_current > p_assign->sat_track_time[curr_obs[j]->sat] && p_assign->sat_track_status[curr_obs[j]->sat] > 0) //- p_assign->gnss_track_num_threshold)
@@ -2515,6 +2572,10 @@ bool GNSSProcess::AddFactor(gtsam::Rot3 rel_rot, gtsam::Point3 rel_pos, gtsam::V
     }
     /////////////////////////////////
     double values[27];
+    // Fixed layout consumed by GnssPsrDoppFactor*:
+    // [0:3] antenna lever arm, [3:9] satellite position/velocity,
+    // [9:15] satellite clock/TGD/weights, [15:23] ionosphere parameters,
+    // [23:27] epoch, frequency, smoothed pseudorange, and Doppler.
     values[0] = Tex_imu_r[0]; values[1] = Tex_imu_r[1]; values[2] = Tex_imu_r[2]; //values[3] = anc_local[0]; values[4] = anc_local[1]; values[5] = anc_local[2];
     values[3] = sv_pos[0]; values[4] = sv_pos[1]; values[5] = sv_pos[2]; values[6] = sv_vel[0]; values[7] = sv_vel[1]; values[8] = sv_vel[2];
     values[9] = svdt; values[10] = tgd; values[11] = svddt; values[12] = pr_uura; values[13] = dp_uura; values[14] = relative_sqrt_info; // psr_weight_adjust;
@@ -2559,6 +2620,9 @@ bool GNSSProcess::AddFactor(gtsam::Rot3 rel_rot, gtsam::Point3 rel_pos, gtsam::V
   cur_key.timecur = time2sec(curr_obs[0]->time);
   cur_key.frame_num = frame_num;
   sat2cp[cur_key] = curr_cp_map;
+  // Store corrected carrier range and satellite position together. The frame
+  // and antenna-offset snapshot are required when a later epoch constructs a
+  // time-differenced factor against this measurement.
 
   // Stage 3: add synchronized base/rover primary and L5 DD carrier factors.
   addDoubleDifferenceFactors(curr_obs, curr_ephem, rot, time_current, factor_id_cur);
@@ -2626,6 +2690,9 @@ bool GNSSProcess::AddFactor(gtsam::Rot3 rel_rot, gtsam::Point3 rel_pos, gtsam::V
   for (uint32_t j = 0; j < meas_index_sats_final.size(); j++)
   {
     double values[11];
+    // GnssCpFactor* receives old/new satellite positions and the change in
+    // clock-corrected carrier range. The unchanged integer ambiguity cancels
+    // because both measurements belong to the same validated tracking arc.
     values[0] = Tex_imu_r[0]; values[1] = Tex_imu_r[1]; values[2] = Tex_imu_r[2]; // values[3] = anc_local[0]; values[4] = anc_local[1]; values[5] = anc_local[2];
     values[3] = meas_svpos_sats_final[j][0]; values[4] = meas_svpos_sats_final[j][1]; values[5] = meas_svpos_sats_final[j][2]; 
     // values[9] = meas_svpos_sats_final[j][0]; values[10] = meas_svpos_sats_final[j][1]; values[11] = meas_svpos_sats_final[j][2];
