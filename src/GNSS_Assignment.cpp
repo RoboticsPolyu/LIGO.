@@ -35,6 +35,7 @@
  */
 
 #include "GNSS_Assignment.h"
+#include "RtkSignalUtils.h"
 
 GNSSAssignment::GNSSAssignment() : process_feat_num(0) {
     // fout_std.open((string(string(ROOT_DIR) + "Log/"+ "std.txt")), ios::out);
@@ -338,15 +339,6 @@ void GNSSAssignment::rinex2ephems(const std::string &rinex_filepath, std::map<ui
 
 void GNSSAssignment::processGNSSBase(const std::vector<ObsPtr> &gnss_meas, std::vector<double> &psr_meas, std::vector<ObsPtr> &valid_meas, std::vector<EphemBasePtr> &valid_ephems, bool gnss_ready, Eigen::Vector3d ecef_pos, double last_gnss_time_process)
 {
-  std::vector<ObsPtr> backup_meas;
-  std::vector<EphemBasePtr> backup_ephems;
-  std::vector<double> backup_psr_meas;
-  backup_meas.clear();
-  backup_ephems.clear();
-  backup_psr_meas.clear();
-  const int n = 20;
-  bool diff_angle[n];
-  std::fill(diff_angle, diff_angle + n, false);
   for (auto obs : gnss_meas)
   {
     // filter according to system
@@ -358,8 +350,8 @@ void GNSSAssignment::processGNSSBase(const std::vector<ObsPtr> &gnss_meas, std::
     double obs_time = time2sec(obs->time);
     if (obs->freqs.empty())    continue;       // no valid signal measurement
     freq_idx_ = -1;
-    double freq = L1_freq(obs, &freq_idx_); // L1_freq NEEDED
-    if (freq_idx_ < 0)   continue;              // no L1 observation
+    double freq = rtkNavigationFrequency(obs, &freq_idx_);
+    if (freq_idx_ < 0)   continue; // no primary or supported fallback signal
     // printf("cn0:%f\n", obs->CN0[freq_idx_]);
     // fout_std << setw(20) << obs_time << " " << sys << " " << obs->sat << " " << obs->psr_std[freq_idx_] << " " << obs->dopp_std[freq_idx_] * LIGHT_SPEED / freq << " " << obs->cp_std[freq_idx_] * LIGHT_SPEED / freq << endl;
     // printf("%f,%f,%f\n", obs->psr[freq_idx_], obs->dopp[freq_idx_] * LIGHT_SPEED / freq, LIGHT_SPEED / freq);
@@ -556,7 +548,7 @@ void GNSSAssignment::processGNSSBase(const std::vector<ObsPtr> &gnss_meas, std::
     }
       const EphemBasePtr &best_ephem = best_ephem_cur;
       // filter by tracking status
-      LOG_IF(FATAL, freq_idx_ < 0) << "No L1 observation found.\n";
+      LOG_IF(FATAL, freq_idx_ < 0) << "No navigation observation found.\n";
       
       // filter by elevation angle
       if (gnss_ready) // && !quick_it) // gnss initialization is completed, then filter the sat by elevation angle // need to be defined
@@ -573,32 +565,12 @@ void GNSSAssignment::processGNSSBase(const std::vector<ObsPtr> &gnss_meas, std::
         //   std::cout << "check angle:" << azel[0] << ";" << azel[1] << std::endl;
           if (azel[1] < gnss_elevation_threshold*M_PI/180.0)
               continue;
-          int angle_id = int(azel[0] / 0.314);
-          if (diff_angle[angle_id])
-          {
-            backup_meas.push_back(obs);
-            backup_ephems.push_back(best_ephem);
-            backup_psr_meas.push_back(hatch_filter_meas[obs->sat]);
-            continue;
-          }
-          diff_angle[angle_id] = true;
       }
       psr_meas.push_back(hatch_filter_meas[obs->sat]); // obs->psr[freq_idx_]); // 
     //   obs->psr[freq_idx_] = hatch_filter_meas[obs->sat];
       valid_meas.push_back(obs);
       valid_ephems.push_back(best_ephem);
-    if (valid_meas.size() >= 15) break; // 
   }
-  if (valid_meas.size() < 15) 
-  {
-    // for (int i = 0; i < backup_meas.size(); i++)
-    // {
-    //   valid_meas.push_back(backup_meas[i]);
-    //   valid_ephems.push_back(backup_ephems[i]);
-    //   psr_meas.push_back(backup_psr_meas[i]);
-    //   if (valid_meas.size() >= 15) break;
-    // }
-  } //
 }
 
 void GNSSAssignment::delete_variables(bool nolidar, size_t frame_delete, int frame_num, size_t &id_accumulate, gtsam::FactorIndices delete_factor)

@@ -897,10 +897,10 @@ void GNSSProcess::updateGNSSStatistics(Eigen::Vector3d &pos) // delete
 
 void GNSSProcess::GnssPsrDoppMeas(const ObsPtr &obs_, const EphemBasePtr &ephem_) 
 {
-  // Pseudorange/Doppler still follows the project's primary-frequency model.
-  // L5 is added separately by addDoubleDifferenceFactors().
-  freq = L1_freq(obs_, &freq_idx);
-  LOG_IF(FATAL, freq < 0) << "No L1 observation found.";
+  // Prefer the primary signal, but retain B2-only BeiDou observations found
+  // in historical u-blox bags so they can also reach the RTK-DD path.
+  freq = rtkNavigationFrequency(obs_, &freq_idx);
+  LOG_IF(FATAL, freq < 0) << "No navigation observation found.";
 
   uint32_t sys = satsys(obs_->sat, NULL);
   double tof = obs_->psr[freq_idx] / LIGHT_SPEED;
@@ -924,7 +924,8 @@ void GNSSProcess::GnssPsrDoppMeas(const ObsPtr &obs_, const EphemBasePtr &ephem_
       sv_tx = time_add(sv_tx, -svdt);
       sv_pos = eph2pos(sv_tx, eph, &svdt); // used in eva
       sv_vel = eph2vel(sv_tx, eph, &svddt); // used in eva
-      tgd = eph->tgd[0];
+      tgd = (sys == SYS_BDS && rtkFrequencyNear(freq, FREQ2_BDS))
+          ? eph->tgd[1] : eph->tgd[0];
       if (sys == SYS_GAL)
       {
           pr_uura = (eph->ura - 2.0) * (obs_->psr_std[freq_idx]/0.16);
@@ -943,10 +944,10 @@ void GNSSProcess::GnssPsrDoppMeas(const ObsPtr &obs_, const EphemBasePtr &ephem_
 
 void GNSSProcess::SvPosCals(const ObsPtr &obs_, const EphemBasePtr &ephem_) 
 {
-  // The primary pseudorange supplies transmit time. The resulting satellite
-  // position is shared by all carrier bands at this epoch.
-  freq = L1_freq(obs_, &freq_idx);
-  LOG_IF(FATAL, freq < 0) << "No L1 observation found.";
+  // The preferred navigation pseudorange supplies transmit time. The
+  // resulting satellite position is shared by all carrier bands at this epoch.
+  freq = rtkNavigationFrequency(obs_, &freq_idx);
+  LOG_IF(FATAL, freq < 0) << "No navigation observation found.";
 
   uint32_t sys = satsys(obs_->sat, NULL);
   double tof = obs_->psr[freq_idx] / LIGHT_SPEED;
@@ -2430,7 +2431,7 @@ bool GNSSProcess::AddFactor(gtsam::Rot3 rel_rot, gtsam::Point3 rel_pos, gtsam::V
     const uint32_t sys = satsys(curr_obs[j]->sat, NULL);
     const uint32_t sys_idx = gnss_comm::sys2idx.at(sys);
     GnssPsrDoppMeas(curr_obs[j], curr_ephem[j]); //, latest_gnss_iono_params);
-    freq = L1_freq(curr_obs[j], &freq_idx); // save
+    freq = rtkNavigationFrequency(curr_obs[j], &freq_idx); // save
     const double wavelength = LIGHT_SPEED / freq; // save
     if (curr_obs[j]->cp_std[freq_idx] < p_assign->gnss_cp_std_threshold)
     {

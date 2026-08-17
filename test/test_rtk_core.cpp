@@ -383,6 +383,30 @@ TEST(RtkSignalSelection, MapsGalileoAndBeiDouSecondaryBands)
             RtkSignalBand::Wide);
 }
 
+TEST(RtkSignalSelection, UsesBeiDouB2WhenPrimaryIsAbsent)
+{
+  auto beidou = std::make_shared<gnss_comm::Obs>();
+  beidou->sat = gnss_comm::sat_no(SYS_BDS, 9);
+  beidou->freqs = {FREQ2_BDS};
+
+  int index = -1;
+  EXPECT_DOUBLE_EQ(rtkNavigationFrequency(beidou, &index), FREQ2_BDS);
+  EXPECT_EQ(index, 0);
+  EXPECT_EQ(classifyRtkSignal(beidou, FREQ2_BDS, true, true),
+            RtkSignalBand::Secondary);
+}
+
+TEST(RtkSignalSelection, PrefersBeiDouPrimaryWhenBothBandsExist)
+{
+  auto beidou = std::make_shared<gnss_comm::Obs>();
+  beidou->sat = gnss_comm::sat_no(SYS_BDS, 9);
+  beidou->freqs = {FREQ2_BDS, FREQ1_BDS};
+
+  int index = -1;
+  EXPECT_DOUBLE_EQ(rtkNavigationFrequency(beidou, &index), FREQ1_BDS);
+  EXPECT_EQ(index, 1);
+}
+
 TEST(RtkSignalSelection, NormalizesLegacyGalileoGpsL2TagToE5b)
 {
   auto galileo = std::make_shared<gnss_comm::Obs>();

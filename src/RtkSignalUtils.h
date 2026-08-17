@@ -51,6 +51,36 @@ inline double normalizeRtkFrequency(uint32_t satellite, double frequency_hz)
   return frequency_hz;
 }
 
+// Select the signal used by the legacy pseudorange/Doppler and Hatch-filter
+// path. Prefer the constellation's primary signal exactly as before. Some
+// u-blox recordings, however, contain BeiDou B2I (1207.14 MHz) without B1I;
+// retaining B2I lets those satellites reach the multi-frequency RTK stage.
+inline double rtkNavigationFrequency(const gnss_comm::ObsPtr &observation,
+                                     int *frequency_index)
+{
+  int primary_index = -1;
+  const double primary = gnss_comm::L1_freq(observation, &primary_index);
+  if (primary_index >= 0 && primary > 0.0)
+  {
+    if (frequency_index) *frequency_index = primary_index;
+    return primary;
+  }
+
+  if (observation &&
+      gnss_comm::satsys(observation->sat, nullptr) == SYS_BDS)
+  {
+    for (size_t index = 0; index < observation->freqs.size(); ++index)
+      if (rtkFrequencyNear(observation->freqs[index], FREQ2_BDS))
+      {
+        if (frequency_index) *frequency_index = static_cast<int>(index);
+        return observation->freqs[index];
+      }
+  }
+
+  if (frequency_index) *frequency_index = -1;
+  return -1.0;
+}
+
 inline RtkSignalBand classifyRtkSignal(const gnss_comm::ObsPtr &observation,
                                        double frequency_hz, bool enable_l5,
                                        bool enable_secondary)
