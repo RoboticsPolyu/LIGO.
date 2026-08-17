@@ -489,6 +489,13 @@ TEST(RtkArcValidation, InterpretsRinexLliAsBitMask)
   EXPECT_TRUE(rtkHalfCycleInvalid(2));
   EXPECT_TRUE(rtkHalfCycleInvalid(3));
   EXPECT_FALSE(rtkHalfCycleInvalid(4));
+
+  EXPECT_TRUE(rtkCarrierPassesCycleSlipDetection(0, 0));
+  EXPECT_FALSE(rtkCarrierPassesCycleSlipDetection(1, 0));
+  EXPECT_FALSE(rtkCarrierPassesCycleSlipDetection(0, 1));
+  EXPECT_FALSE(rtkCarrierPassesCycleSlipDetection(2, 0));
+  // Galileo bit 2 identifies BOC tracking and is not a loss-of-lock flag.
+  EXPECT_TRUE(rtkCarrierPassesCycleSlipDetection(4, 4));
 }
 
 TEST(RtkArcValidation, UsesIndependentBaseEpochGapTolerance)

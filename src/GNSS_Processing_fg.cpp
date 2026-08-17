@@ -1318,6 +1318,7 @@ void GNSSProcess::addDoubleDifferenceFactors(
   size_t invalid_carriers = 0;
   size_t missing_base_carriers = 0;
   size_t half_cycle_rejections = 0;
+  size_t cycle_slip_rejections = 0;
   size_t rover_primary = 0, rover_secondary = 0, rover_l5 = 0;
   size_t matched_primary = 0, matched_secondary = 0, matched_l5 = 0;
   size_t rover_extra = 0, rover_wide = 0;
@@ -1326,6 +1327,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
   std::vector<std::string> invalid_phase_examples;
   std::vector<std::string> no_base_examples;
   std::vector<std::string> half_cycle_examples;
+  std::vector<std::string> cycle_slip_examples;
+  std::set<std::pair<uint32_t, uint8_t>> slipped_satellite_bands;
   for (size_t index = 0; index < observations.size(); ++index)
   {
     const ObsPtr &observation = observations[index];
@@ -1424,6 +1427,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
           rtkHalfCycleInvalid(base->loss_of_lock))
       {
         ++half_cycle_rejections;
+        slipped_satellite_bands.insert(
+            {observation->sat, static_cast<uint8_t>(signal_band)});
         if (half_cycle_examples.size() < 8)
         {
           std::ostringstream sample;
@@ -1433,6 +1438,24 @@ void GNSSProcess::addDoubleDifferenceFactors(
                  << "/rover_lli=" << static_cast<int>(rover_lli)
                  << "/base_lli=" << static_cast<int>(base->loss_of_lock);
           half_cycle_examples.push_back(sample.str());
+        }
+        continue;
+      }
+      if (!rtkCarrierPassesCycleSlipDetection(rover_lli,
+                                              base->loss_of_lock))
+      {
+        ++cycle_slip_rejections;
+        slipped_satellite_bands.insert(
+            {observation->sat, static_cast<uint8_t>(signal_band)});
+        if (cycle_slip_examples.size() < 8)
+        {
+          std::ostringstream sample;
+          sample << sat2str(observation->sat) << '/' << rtkBandName(signal_band)
+                 << "/freqMHz=" << std::fixed << std::setprecision(3)
+                 << frequency / 1.0e6
+                 << "/rover_lli=" << static_cast<int>(rover_lli)
+                 << "/base_lli=" << static_cast<int>(base->loss_of_lock);
+          cycle_slip_examples.push_back(sample.str());
         }
         continue;
       }
@@ -1462,6 +1485,22 @@ void GNSSProcess::addDoubleDifferenceFactors(
            normalized_frequency, rtkLossOfLock(rover_lli),
            rtkLossOfLock(base->loss_of_lock)});
     }
+  }
+
+  // A rejected slip must also terminate every existing DD arc that used the
+  // carrier as either reference or target. Otherwise a clean sample in the
+  // next epoch could reuse the pre-slip ambiguity while its time gap remains
+  // within rtk_ambiguity_gap_tolerance.
+  for (auto ambiguity = ambiguities_.begin(); ambiguity != ambiguities_.end();)
+  {
+    const uint32_t reference_satellite = std::get<0>(ambiguity->first);
+    const uint32_t target_satellite = std::get<1>(ambiguity->first);
+    const uint8_t band = std::get<2>(ambiguity->first);
+    if (slipped_satellite_bands.count({reference_satellite, band}) > 0 ||
+        slipped_satellite_bands.count({target_satellite, band}) > 0)
+      ambiguity = ambiguities_.erase(ambiguity);
+    else
+      ++ambiguity;
   }
 
   Eigen::Vector3d rover_ecef;
@@ -1853,6 +1892,12 @@ void GNSSProcess::addDoubleDifferenceFactors(
       if (index > 0) half_cycle_detail << ',';
       half_cycle_detail << half_cycle_examples[index];
     }
+    std::ostringstream cycle_slip_detail;
+    for (size_t index = 0; index < cycle_slip_examples.size(); ++index)
+    {
+      if (index > 0) cycle_slip_detail << ',';
+      cycle_slip_detail << cycle_slip_examples[index];
+    }
     std::ostringstream dd_sigma_detail;
     for (size_t index = 0; index < dd_sigma_examples.size(); ++index)
     {
@@ -1876,11 +1921,13 @@ void GNSSProcess::addDoubleDifferenceFactors(
         << ",nlos_satellites:" << nlos_satellite_rejections
         << ",invalid_phase:" << invalid_carriers
         << ",no_base_signal:" << missing_base_carriers
-        << ",half_cycle:" << half_cycle_rejections << ']'
+        << ",half_cycle:" << half_cycle_rejections
+        << ",cycle_slip:" << cycle_slip_rejections << ']'
         << " unsupported_examples=[" << unsupported_detail.str() << ']'
         << " invalid_phase_examples=[" << invalid_phase_detail.str() << ']'
         << " no_base_examples=[" << no_base_detail.str() << ']'
         << " half_cycle_examples=[" << half_cycle_detail.str() << ']'
+        << " cycle_slip_examples=[" << cycle_slip_detail.str() << ']'
         << " groups=" << reference_by_group.size()
         << " references=[" << references.str() << ']'
         << " factors_added=" << epoch_factors

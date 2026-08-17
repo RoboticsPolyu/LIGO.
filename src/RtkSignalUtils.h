@@ -144,6 +144,14 @@ inline bool rtkHalfCycleInvalid(uint8_t lli)
   return (lli & 0x02U) != 0U;
 }
 
+// A carrier may enter DD reference/target selection only when both rover and
+// base observations have passed the receiver/RINEX LLI cycle-slip checks.
+inline bool rtkCarrierPassesCycleSlipDetection(uint8_t rover_lli,
+                                               uint8_t base_lli)
+{
+  return !rtkLossOfLock(rover_lli) && !rtkLossOfLock(base_lli);
+}
+
 inline bool rtkArcIsContinuous(double previous_timestamp,
                                double current_timestamp,
                                double gap_tolerance_seconds)
