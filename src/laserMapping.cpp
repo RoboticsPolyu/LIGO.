@@ -47,6 +47,9 @@
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
 #include <map>
+#include <fstream>
+#include <limits>
+#include <sstream>
 #include <unordered_set>
 #include "li_initialization.h"
 #include <malloc.h>
@@ -69,6 +72,70 @@ bool init_map = false, flg_first_scan = true;
 std::vector<ObsPtr> gnss_cur;
 Eigen::Vector3d first_pvt_anc, first_lla_anc;
 Eigen::Vector3d first_pvt_used, first_lla_used;
+
+struct GroundTruthSample
+{
+    double timestamp;
+    Eigen::Vector3d ecef;
+};
+
+std::vector<GroundTruthSample> ground_truth_samples;
+
+bool loadGroundTruthEcef(const std::string &path)
+{
+    ground_truth_samples.clear();
+    if (path.empty()) return false;
+
+    std::ifstream stream(path);
+    if (!stream)
+    {
+        ROS_ERROR_STREAM("Unable to open ECEF ground-truth file: " << path);
+        return false;
+    }
+    std::string line;
+    while (std::getline(stream, line))
+    {
+        std::istringstream fields(line);
+        double utc_time, gps_week, gps_sow, latitude, longitude, height;
+        double ecef_x, ecef_y, ecef_z;
+        if (!(fields >> utc_time >> gps_week >> gps_sow
+                     >> latitude >> longitude >> height
+                     >> ecef_x >> ecef_y >> ecef_z))
+            continue;
+        if (std::isfinite(utc_time) && std::isfinite(ecef_x) &&
+            std::isfinite(ecef_y) && std::isfinite(ecef_z))
+            ground_truth_samples.push_back(
+                {utc_time, Eigen::Vector3d(ecef_x, ecef_y, ecef_z)});
+    }
+    std::sort(ground_truth_samples.begin(), ground_truth_samples.end(),
+              [](const GroundTruthSample &lhs, const GroundTruthSample &rhs)
+              { return lhs.timestamp < rhs.timestamp; });
+    ROS_INFO_STREAM("Loaded " << ground_truth_samples.size()
+                    << " ECEF ground-truth samples from " << path);
+    return !ground_truth_samples.empty();
+}
+
+bool nearestGroundTruth(double timestamp, GroundTruthSample &sample)
+{
+    if (ground_truth_samples.empty()) return false;
+    const auto upper = std::lower_bound(
+        ground_truth_samples.begin(), ground_truth_samples.end(), timestamp,
+        [](const GroundTruthSample &entry, double time)
+        { return entry.timestamp < time; });
+    auto nearest = upper;
+    if (upper == ground_truth_samples.end())
+        nearest = std::prev(upper);
+    else if (upper != ground_truth_samples.begin())
+    {
+        const auto lower = std::prev(upper);
+        if (timestamp - lower->timestamp <= upper->timestamp - timestamp)
+            nearest = lower;
+    }
+    if (std::abs(nearest->timestamp - timestamp) > ground_truth_max_time_diff_s)
+        return false;
+    sample = *nearest;
+    return true;
+}
 
 bool  flg_reset = false, flg_exit = false;
 
@@ -297,6 +364,12 @@ void writeStateEstimate(double timestamp, const state_output &state,
         ecef_velocity = ecef_from_local * state.vel;
         ecef_gravity = ecef_from_local * state.gravity;
     }
+    GroundTruthSample ground_truth;
+    const bool gt_valid = ecef_valid && nearestGroundTruth(timestamp, ground_truth);
+    const Eigen::Vector3d gt_ecef = gt_valid
+        ? ground_truth.ecef : Eigen::Vector3d::Constant(nan);
+    Eigen::Vector3d ecef_error = Eigen::Vector3d::Constant(nan);
+    if (gt_valid) ecef_error = ecef_position - gt_ecef;
     const Eigen::Quaterniond local_q(state.rot);
     const Eigen::Quaterniond ecef_q = ecef_valid
         ? Eigen::Quaterniond(ecef_from_local * state.rot)
@@ -316,6 +389,11 @@ void writeStateEstimate(double timestamp, const state_output &state,
                << ',' << static_cast<int>(ecef_valid);
     write_vector(state.pos);
     write_vector(ecef_position);
+    fout_state << ',' << static_cast<int>(gt_valid)
+               << ',' << (gt_valid ? ground_truth.timestamp : nan);
+    write_vector(gt_ecef);
+    write_vector(ecef_error);
+    fout_state << ',' << (gt_valid ? ecef_error.norm() : nan);
     write_vector(state.vel);
     write_vector(ecef_velocity);
     fout_state << ',' << local_q.w() << ',' << local_q.x()
@@ -832,6 +910,8 @@ int main(int argc, char** argv)
     kf_output.change_P(P_init_output);
     Eigen::Matrix<double, 24, 24> Q_output = process_noise_cov_output();
     open_file();
+    if (!ground_truth_file.empty())
+        loadGroundTruthEcef(LOCAL_FILE_DIR(ground_truth_file));
 
     /*** ROS subscribe initialization ***/
     ros::Subscriber sub_pcl = p_pre->lidar_type == AVIA ? \

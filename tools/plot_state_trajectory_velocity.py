@@ -33,7 +33,7 @@ def parse_args() -> argparse.Namespace:
         "--output",
         type=Path,
         help=("output filename base; saves four files with _3d_trajectories, "
-              "_2d_trajectories, _velocities, and _alignment suffixes"),
+              "_2d_trajectories, _velocities, _alignment, and _errors suffixes"),
     )
     parser.add_argument(
         "--absolute-ecef",
@@ -270,6 +270,26 @@ def plot_components(
     axis.legend(loc="best", ncol=2)
 
 
+def plot_position_error(
+    axis: plt.Axes, elapsed: np.ndarray, error: np.ndarray
+) -> None:
+    """Plot signed ECEF component errors and the 3D position-error norm."""
+    for index, (label, color) in enumerate(
+        (("x", "tab:red"), ("y", "tab:green"), ("z", "tab:blue"))
+    ):
+        axis.plot(elapsed, error[:, index], label=f"e{label}", color=color,
+                  linewidth=0.9)
+    norm = np.linalg.norm(error, axis=1)
+    axis.plot(elapsed, norm, label="3D norm", color="black", linewidth=1.3)
+    axis.set_title(
+        f"ECEF position error (RMSE={np.sqrt(np.mean(norm ** 2)):.3f} m)"
+    )
+    axis.set_xlabel("elapsed ground-truth time [s]")
+    axis.set_ylabel("estimate - ground truth [m]")
+    axis.grid(True, alpha=0.3)
+    axis.legend(loc="best", ncol=2)
+
+
 def quaternion_to_euler_degrees(quaternion: np.ndarray) -> np.ndarray:
     """Convert w-x-y-z quaternions to ZYX roll, pitch, yaw in degrees."""
     norm = np.linalg.norm(quaternion, axis=1)
@@ -336,6 +356,7 @@ def main() -> None:
     alignment_figure, (anchor_axis, alignment_axis) = plt.subplots(
         1, 2, figsize=(15, 7), constrained_layout=True
     )
+    error_figure, error_axis = plt.subplots(figsize=(12, 6), constrained_layout=True)
 
     plot_trajectory(
         local_trajectory_axis,
@@ -360,13 +381,34 @@ def main() -> None:
         ecef_anchor = ecef_position[0].copy()
         plotted_ecef = ecef_position if args.absolute_ecef else ecef_position - ecef_anchor
         plotted_gt = None
-        if args.ground_truth:
+        gt_error = None
+        gt_columns = (
+            "gt_valid", "gt_timestamp_s", "gt_ecef_x_m", "gt_ecef_y_m",
+            "gt_ecef_z_m",
+        )
+        if set(gt_columns).issubset(set(data.dtype.names or ())):
+            gt_position_all = xyz(data, "gt_ecef", "m")
+            gt_mask = ecef_mask & (np.asarray(data["gt_valid"], dtype=int) == 1)
+            gt_mask &= np.all(np.isfinite(gt_position_all), axis=1)
+            if np.any(gt_mask):
+                matched_estimate = ecef_position_all[gt_mask]
+                gt_position = gt_position_all[gt_mask]
+                gt_time = np.asarray(data["gt_timestamp_s"], dtype=float)[gt_mask]
+                plotted_gt = (gt_position if args.absolute_ecef
+                              else gt_position - ecef_anchor)
+                gt_error = matched_estimate - gt_position
+        if plotted_gt is None and args.ground_truth:
             if not args.ground_truth.is_file():
                 raise FileNotFoundError(f"ground-truth file does not exist: {args.ground_truth}")
-            _, gt_position = load_inertial_explorer_gt(
+            gt_time, gt_position = load_inertial_explorer_gt(
                 args.ground_truth, timestamp_ecef[0], timestamp_ecef[-1]
             )
-            plotted_gt = gt_position if args.absolute_ecef else gt_position - gt_position[0]
+            plotted_gt = gt_position if args.absolute_ecef else gt_position - ecef_anchor
+            interpolated_estimate = np.column_stack([
+                np.interp(gt_time, timestamp_ecef, ecef_position[:, component])
+                for component in range(3)
+            ])
+            gt_error = interpolated_estimate - gt_position
         title = "ECEF trajectory (absolute)" if args.absolute_ecef else (
             "ECEF trajectory relative to first valid point\n"
             f"anchor = [{ecef_anchor[0]:.3f}, {ecef_anchor[1]:.3f}, {ecef_anchor[2]:.3f}] m"
@@ -392,6 +434,12 @@ def main() -> None:
             ecef_velocity,
             "ECEF-frame velocity",
         )
+        if gt_error is not None:
+            plot_position_error(error_axis, gt_time - gt_time[0], gt_error)
+        else:
+            error_axis.set_title("ECEF position error unavailable")
+            error_axis.text(0.5, 0.5, "No matched ground truth", ha="center",
+                            va="center", transform=error_axis.transAxes)
     else:
         ecef_trajectory_axis.set_title("ECEF trajectory unavailable")
         ecef_trajectory_axis.text2D(
@@ -408,6 +456,9 @@ def main() -> None:
             0.5, 0.5, "No rows have ecef_valid=1", ha="center", va="center",
             transform=ecef_trajectory_2d_axis.transAxes,
         )
+        error_axis.set_title("ECEF position error unavailable")
+        error_axis.text(0.5, 0.5, "No valid ECEF estimate", ha="center",
+                        va="center", transform=error_axis.transAxes)
 
     anchor_columns = tuple(f"anchor_e0_{axis}_m" for axis in "xyz")
     alignment_columns = tuple(
@@ -457,6 +508,7 @@ def main() -> None:
         (trajectory_2d_figure, "2d_trajectories", "2D trajectories"),
         (velocity_figure, "velocities", "Velocities"),
         (alignment_figure, "alignment", "ECEF anchor and alignment"),
+        (error_figure, "errors", "ECEF position errors"),
     )
     for figure, _, title in figures:
         figure.suptitle(f"LIGO {title} — {args.input.name}", fontsize=14)

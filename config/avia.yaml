@@ -48,6 +48,10 @@ gnss:
     pvt_is_gt: true            # true: the rtk (ground truth) is solved online and saved in /ublox_driver/receiver_pvt topic. false: read rtk from local file  
     gt_file_name: " "
     gt_file_type: 1                    # 1: livox, 2: urban, 3: m2dgr
+    # Optional Inertial Explorer evaluation report. Numeric rows must contain
+    # Unix/UTC time in column 1 and ECEF XYZ in columns 7-9.
+    ground_truth_file: "/media/psf/Downloads/20260508_gt.txt"
+    ground_truth_max_time_diff_s: 0.05
     outlier_rejection: true            # true: use robust function for gnss factors
     psr_dopp_weight: 1 # 10
     cp_weight: 10 

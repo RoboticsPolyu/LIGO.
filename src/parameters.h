@@ -108,6 +108,8 @@ extern double dyn_filter_resolution;
 
 extern std::string gnss_ephem_topic, gnss_glo_ephem_topic, gnss_meas_topic, gnss_iono_params_topic;
 extern std::string gt_fname, ephem_fname;
+extern std::string ground_truth_file;
+extern double ground_truth_max_time_diff_s;
 extern std::string gnss_tp_info_topic, local_trigger_info_topic, rtk_pvt_topic, rtk_lla_topic;
 extern std::vector<double> default_gnss_iono_params;
 extern double gnss_local_time_diff, gnss_ekf_noise;

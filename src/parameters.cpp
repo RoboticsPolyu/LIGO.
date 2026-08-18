@@ -95,6 +95,8 @@ double time_update_last = 0.0, time_current = 0.0, time_predict_last_const = 0.0
 
 std::string gnss_ephem_topic, gnss_glo_ephem_topic, gnss_meas_topic, gnss_iono_params_topic;
 std::string gt_fname, ephem_fname;
+std::string ground_truth_file;
+double ground_truth_max_time_diff_s = 0.05;
 std::string gnss_tp_info_topic, local_trigger_info_topic, rtk_pvt_topic, rtk_lla_topic;
 std::vector<double> default_gnss_iono_params(8, 0.0);
 double gnss_local_time_diff = 18.0;
@@ -159,6 +161,9 @@ void readParameters(ros::NodeHandle &nh)
   nh.param<double>("preprocess/det_range", p_pre->det_range, 1.0);
   nh.param<int>("preprocess/lidar_type", lidar_type, 1);
   nh.param<int>("gnss/gt_file_type", gt_file_type, 1);
+  nh.param<std::string>("gnss/ground_truth_file", ground_truth_file, "");
+  nh.param<double>("gnss/ground_truth_max_time_diff_s",
+                   ground_truth_max_time_diff_s, 0.05);
   nh.param<int>("preprocess/scan_line", p_pre->N_SCANS, 16);
   nh.param<int>("preprocess/scan_rate", p_pre->SCAN_RATE, 10);
   nh.param<int>("preprocess/timestamp_unit", p_pre->time_unit, 1);
@@ -364,6 +369,8 @@ void open_file()
         fout_state << "timestamp_lidar_s,timestamp_gnss_gpst_s,ecef_valid,"
             "local_pos_x_m,local_pos_y_m,local_pos_z_m,"
             "ecef_pos_x_m,ecef_pos_y_m,ecef_pos_z_m,"
+            "gt_valid,gt_timestamp_s,gt_ecef_x_m,gt_ecef_y_m,gt_ecef_z_m,"
+            "ecef_error_x_m,ecef_error_y_m,ecef_error_z_m,ecef_error_norm_m,"
             "local_vel_x_mps,local_vel_y_mps,local_vel_z_mps,"
             "ecef_vel_x_mps,ecef_vel_y_mps,ecef_vel_z_mps,"
             "local_q_w,local_q_x,local_q_y,local_q_z,"

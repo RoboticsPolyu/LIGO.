@@ -164,6 +164,26 @@ epoch, including separate primary-band and L5/E5a counts.
 The bag-compatibility target scans every rover GNSS epoch and reports time
 overlap, matched carriers, and the number of constructible DD factors.
 
+### ECEF ground-truth evaluation
+
+Set `gnss/ground_truth_file` to an absolute path (or a path relative to the
+package `Data/` directory) for an Inertial Explorer report whose first numeric
+column is Unix/UTC time and columns 7--9 are ECEF XYZ. The nearest sample is
+written to `Log/state_estimate_*.csv` when it is within
+`gnss/ground_truth_max_time_diff_s` of the LiDAR state timestamp. Rows include
+the matched ECEF ground truth, signed XYZ errors, and the 3D error norm; bags
+without a configured ground-truth file continue to write `gt_valid=0`.
+
+Plot trajectories, velocities, alignment, and position errors with:
+
+```
+python3 tools/plot_state_trajectory_velocity.py Log/state_estimate_<time>.csv \
+  --output Log/evaluation.png --no-show
+```
+
+The tool reads embedded ground truth automatically. For an older CSV, pass
+the report explicitly with `--ground-truth /path/to/report.txt`.
+
 For a headless integration replay, use
 `launch/mapping_avia_rtk_bag_test.launch`. The current bag publishes
 `livox_ros_driver2/CustomMsg`, whereas this repository consumes

@@ -44,9 +44,9 @@ gnss:
     ephem_from_rinex: false            # true: read ephem from rinex. false: get ephem from rosbag
     ephem_file_name: " "
     obs_from_rinex: false              # true: read gnss obs (e.g., pseudo range, doppler, carrier-phase) from rinex. false: get obs from rosbag
-    pvt_is_gt: true           # false: load ground truth from gt_file_name
-    gt_file_name: "/media/psf/Downloads/20260508_gt.txt"
-    gt_file_type: 4            # 1: livox, 2: urban, 3: m2dgr, 4: Inertial Explorer
+    pvt_is_gt: false           # false: load ground truth from gt_file_name
+    ground_truth_file: "/media/psf/Downloads/20260508_gt.txt"
+    ground_truth_max_time_diff_s: 0.05
     outlier_rejection: true            # true: use robust function for gnss factors
     psr_dopp_weight: 1 # 10
     cp_weight: 10 
