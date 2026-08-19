@@ -38,7 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--absolute-ecef",
         action="store_true",
-        help="plot absolute ECEF coordinates instead of offsets from the first valid point",
+        help="plot absolute ECEF instead of transforming ECEF trajectories to local",
     )
     parser.add_argument(
         "--ground-truth",
@@ -208,11 +208,13 @@ def plot_trajectory_2d(
 
     # Plot using selected indices
     axis.plot(points[:, h_idx], points[:, v_idx], color="tab:blue", linewidth=1.2,
-              label="estimate" if reference is not None else None)
+            marker='o', markersize=2,  # Add circular markers
+            label="estimate" if reference is not None else None)
     if reference is not None:
         axis.plot(reference[:, h_idx], reference[:, v_idx], color="tab:orange",
-                  linewidth=1.2, label="ground truth")
-
+                linewidth=1.2, marker='o', markersize=2,
+                label="ground truth")
+    
     axis.scatter(points[0, h_idx], points[0, v_idx], color="tab:green",
                  s=42, label="start", zorder=3)
     axis.scatter(points[-1, h_idx], points[-1, v_idx], color="tab:red",
@@ -281,6 +283,21 @@ def quaternion_to_euler_degrees(quaternion: np.ndarray) -> np.ndarray:
     yaw = np.arctan2(2.0 * (w * z + x * y),
                      1.0 - 2.0 * (y * y + z * z))
     return np.rad2deg(np.column_stack((roll, pitch, yaw)))
+
+
+def quaternion_to_rotation_matrix(quaternion: np.ndarray) -> np.ndarray:
+    """Return the local-to-ECEF rotation for one w-x-y-z quaternion."""
+    quaternion = np.asarray(quaternion, dtype=float)
+    quaternion /= np.linalg.norm(quaternion)
+    w, x, y, z = quaternion
+    return np.array([
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w),
+         2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z),
+         2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w),
+         1.0 - 2.0 * (x * x + y * y)],
+    ])
 
 
 def main() -> None:
@@ -357,21 +374,58 @@ def main() -> None:
         ecef_position = ecef_position_all[ecef_mask]
         ecef_velocity = ecef_velocity_all[ecef_mask]
         timestamp_ecef = timestamp[ecef_mask]
-        ecef_anchor = ecef_position[0].copy()
-        plotted_ecef = ecef_position if args.absolute_ecef else ecef_position - ecef_anchor
+        available_columns = set(data.dtype.names or ())
+        anchor_columns = tuple(f"anchor_e0_{axis}_m" for axis in "xyz")
+        alignment_columns = tuple(
+            f"alignment_p0_q_{component}" for component in ("w", "x", "y", "z")
+        )
+        require_columns(available_columns, anchor_columns + alignment_columns)
+        anchor_all = np.column_stack([data[name] for name in anchor_columns]).astype(float)
+        alignment_all = np.column_stack(
+            [data[name] for name in alignment_columns]
+        ).astype(float)
+        transform_mask = (
+            ecef_mask
+            & np.all(np.isfinite(anchor_all), axis=1)
+            & np.all(np.isfinite(alignment_all), axis=1)
+        )
+        if not np.any(transform_mask):
+            raise ValueError("CSV has no finite E(0)/P(0) alignment samples")
+
+        # E(0) and P(0) estimate one persistent map-to-ECEF transform but are
+        # refined over time. Use the final estimate for every point so the
+        # plotted local frame is fixed and estimate/GT errors are not absorbed
+        # by a different transform at each epoch.
+        final_transform_index = np.flatnonzero(transform_mask)[-1]
+        ecef_anchor = anchor_all[final_transform_index]
+        ecef_from_local = quaternion_to_rotation_matrix(
+            alignment_all[final_transform_index]
+        )
+        estimate_local_from_ecef = (ecef_position - ecef_anchor) @ ecef_from_local
+        local_velocity_from_ecef = ecef_velocity @ ecef_from_local
+
+        plotted_ecef = ecef_position if args.absolute_ecef else estimate_local_from_ecef
         plotted_gt = None
         if args.ground_truth:
             if not args.ground_truth.is_file():
                 raise FileNotFoundError(f"ground-truth file does not exist: {args.ground_truth}")
-            _, gt_position = load_inertial_explorer_gt(
+            gt_timestamp, gt_position = load_inertial_explorer_gt(
                 args.ground_truth, timestamp_ecef[0], timestamp_ecef[-1]
             )
-            plotted_gt = gt_position if args.absolute_ecef else gt_position - gt_position[0]
+            # Compare synchronized points: interpolate the dense IE truth onto
+            # the estimator timestamps before applying the same rigid transform.
+            matched_gt_ecef = np.column_stack([
+                np.interp(timestamp_ecef, gt_timestamp, gt_position[:, component])
+                for component in range(3)
+            ])
+            plotted_gt = (matched_gt_ecef if args.absolute_ecef else
+                          (matched_gt_ecef - ecef_anchor) @ ecef_from_local)
         title = "ECEF trajectory (absolute)" if args.absolute_ecef else (
-            "ECEF trajectory relative to first valid point\n"
-            f"anchor = [{ecef_anchor[0]:.3f}, {ecef_anchor[1]:.3f}, {ecef_anchor[2]:.3f}] m"
+            "ECEF estimate and ground truth expressed in the local frame\n"
+            f"using final E(0) = [{ecef_anchor[0]:.3f}, "
+            f"{ecef_anchor[1]:.3f}, {ecef_anchor[2]:.3f}] m"
         )
-        prefix = "ECEF" if args.absolute_ecef else "delta ECEF"
+        prefix = "ECEF" if args.absolute_ecef else "local"
         plot_trajectory(
             ecef_trajectory_axis,
             plotted_ecef,
@@ -382,15 +436,16 @@ def main() -> None:
         plot_trajectory_2d(
             ecef_trajectory_2d_axis,
             plotted_ecef,
-            f"{prefix} trajectory (x-y)",
+            f"{prefix} trajectory from ECEF (x-y)",
             (f"{prefix} x [m]", f"{prefix} y [m]"),
             plotted_gt,
         )
         plot_velocity(
             ecef_velocity_axis,
             timestamp_ecef - timestamp_ecef[0],
-            ecef_velocity,
-            "ECEF-frame velocity",
+            ecef_velocity if args.absolute_ecef else local_velocity_from_ecef,
+            "ECEF-frame velocity" if args.absolute_ecef else
+            "ECEF velocity expressed in local frame",
         )
     else:
         ecef_trajectory_axis.set_title("ECEF trajectory unavailable")

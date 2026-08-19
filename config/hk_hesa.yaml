@@ -41,6 +41,7 @@ gnss:
     # Full mapping mode. Keep this explicit so a previous GNSS/IMU-only
     # roslaunch cannot leave a stale private parameter in a reused ROS master.
     nolidar: false
+    gnss_enable: false
     ephem_from_rinex: false            # true: read ephem from rinex. false: get ephem from rosbag
     ephem_file_name: " "
     obs_from_rinex: false              # true: read gnss obs (e.g., pseudo range, doppler, carrier-phase) from rinex. false: get obs from rosbag
@@ -52,7 +53,7 @@ gnss:
     cp_weight: 10 
     # Float RTK: base epochs must use the same GPST seconds as rover observations.
     use_double_differences: true
-    use_dd_pseudorange: false       # add primary-band code DD factors after NLOS rejection
+    use_dd_pseudorange: true       # add primary-band code DD factors after NLOS rejection
     # use_dd_carrier: true                # add carrier DD factors and ambiguities
     use_secondary: true                # GPS L2, Galileo E5b, BeiDou B2
     use_l5: true                       # add GPS L5/Galileo E5a/BeiDou B2a carrier DD factors
@@ -87,7 +88,7 @@ gnss:
     lambda_postfix_cost_tolerance: 0.1
 
     # Optional dual-frequency geometry-free cycle-slip detector.
-    enable_geometry_free_slip: true
+    enable_geometry_free_slip: false
     # The maximum absolute geometry-free residual to accept a carrier-phase factor.
     rtk_geometry_free_slip_threshold: 0.1
     # GICI-style dual-frequency Melbourne-Wubbena detector. Unlike GF, this
@@ -108,7 +109,7 @@ gnss:
     rtk_satellite_display_radius: 50.0
     # Enable LiDAR-map obstruction classification for the displayed satellite
     # lines of sight. A blocked ray is drawn thick red and labelled BLOCKED.
-    rtk_satellite_obstruction_detection: true
+    rtk_satellite_obstruction_detection: false
 
     # Maximum distance [m] searched along the true LOS for building points.
     # This is independent of rtk_satellite_display_radius: changing it alters
@@ -159,7 +160,7 @@ gnss:
     outlier_thres_init: 10 # 10         # parameter for robust fucntion of initial GNSS factors
     window_size: 10 # <= 10             # window size of GNSS observations used for intialization
     # Delay global alignment until the urban trajectory provides observable yaw.
-    use_motion_gated_global_alignment: true
+    use_motion_gated_global_alignment: false
     alignment_min_displacement_m: 20.0
     # Reject SPP/local trajectory fits contaminated by severe multipath.
     alignment_max_rmse_m: 10.0
