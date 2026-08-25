@@ -52,8 +52,8 @@ gnss:
     psr_dopp_weight: 1 # 10
     cp_weight: 10 
     # Float RTK: base epochs must use the same GPST seconds as rover observations.
-    use_double_differences: true
-    use_dd_pseudorange: false       # add primary-band code DD factors after NLOS rejection
+    use_dd_pseudorange: true           # independently enable primary-band code DD factors
+    use_dd_carrier_phase: true         # independently enable carrier-phase DD factors and ambiguity fixing
     use_secondary: true                # GPS L2, Galileo E5b, BeiDou B2
     use_l5: true                       # add GPS L5/Galileo E5a/BeiDou B2a carrier DD factors
     # HKSC RINEX for 2025-03-17, covering this bag's GPST near 112325 s.
@@ -85,7 +85,7 @@ gnss:
     # Enable LiDAR-map obstruction classification for the displayed satellite
     # lines of sight. A blocked ray is drawn thick red and labelled BLOCKED.
 
-    rtk_satellite_obstruction_detection: true
+    rtk_satellite_obstruction_detection: false
     # Maximum distance [m] searched along the true LOS for building points.
     # Independent of rtk_satellite_display_radius, which only controls RViz.
     # Must be greater than rtk_satellite_obstruction_min_range.

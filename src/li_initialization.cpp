@@ -88,7 +88,18 @@ void rtk_pvt_callback(const GnssPVTSolnMsgConstPtr &groundt_pvt)
     // the absolute epoch and prevents otherwise synchronized samples from
     // being paired during GNSS/LiDAR initialization.
     double ts = time2sec(gpst2time(groundt_pvt->time.week, groundt_pvt->time.tow));
-    p_gnss->inputpvt(ts, groundt_pvt->latitude, groundt_pvt->longitude, groundt_pvt->altitude, groundt_pvt->carr_soln, groundt_pvt->diff_soln);
+    p_gnss->inputRtkPvtMeasurement(
+        ts, groundt_pvt->latitude, groundt_pvt->longitude,
+        groundt_pvt->altitude, groundt_pvt->carr_soln,
+        groundt_pvt->diff_soln);
+    // When configured as the alignment source, feed the same sample into the
+    // initialization buffer. Otherwise that buffer contains file-backed GT.
+    if (p_gnss->p_assign->pvt_is_gt)
+    {
+        p_gnss->inputpvt(ts, groundt_pvt->latitude, groundt_pvt->longitude,
+                         groundt_pvt->altitude, groundt_pvt->carr_soln,
+                         groundt_pvt->diff_soln);
+    }
 }
 
 void rtk_lla_callback(const sensor_msgs::NavSatFixConstPtr &lla_msg)

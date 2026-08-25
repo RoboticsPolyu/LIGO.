@@ -500,6 +500,40 @@ TEST(RtkArcValidation, UsesIndependentBaseEpochGapTolerance)
   EXPECT_FALSE(rtkArcIsContinuous(0.0, 1.0, 1.5));
 }
 
+TEST(RtkCycleSlipDetection, GeometryFreeUsesCarrierMeters)
+{
+  const double primary_frequency = FREQ1;
+  const double secondary_frequency = FREQ2;
+  const double initial = rtkGeometryFreeMeters(
+      100000.0, primary_frequency, 80000.0, secondary_frequency);
+  const double slipped = rtkGeometryFreeMeters(
+      100001.0, primary_frequency, 80000.0, secondary_frequency);
+  EXPECT_NEAR(slipped - initial, LIGHT_SPEED / primary_frequency, 1.0e-9);
+}
+
+TEST(RtkCycleSlipDetection, MelbourneWubbenaReturnsWideLaneCycles)
+{
+  const double primary_frequency = FREQ1;
+  const double secondary_frequency = FREQ2;
+  const double primary_phase = 110000000.0;
+  const double secondary_phase = 85000000.0;
+  const double primary_code = 21000000.0;
+  const double secondary_code = 21000004.0;
+  const double expected_phase_m = LIGHT_SPEED *
+      (primary_phase - secondary_phase) /
+      (primary_frequency - secondary_frequency);
+  const double expected_code_m =
+      (primary_frequency * primary_code +
+       secondary_frequency * secondary_code) /
+      (primary_frequency + secondary_frequency);
+  const double expected_cycles = (expected_phase_m - expected_code_m) /
+      (LIGHT_SPEED / (primary_frequency - secondary_frequency));
+  EXPECT_NEAR(rtkMelbourneWubbenaCycles(
+                  primary_phase, primary_code, primary_frequency,
+                  secondary_phase, secondary_code, secondary_frequency),
+              expected_cycles, 1.0e-8);
+}
+
 TEST(RtkNoiseModel, PropagatesAllFourCarrierUncertainties)
 {
   const double satellite_variance = rtkSingleDifferenceVarianceMeters2(

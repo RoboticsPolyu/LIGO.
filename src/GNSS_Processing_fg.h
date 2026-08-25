@@ -134,6 +134,9 @@ class GNSSProcess
   bool GNSSLIAlign();
   void updateGNSSStatistics(Eigen::Vector3d &pos);
   void inputpvt(double ts, double lat, double lon, double alt, int float_sol, int diff_sol);
+  /// Cache the latest receiver-PVT solution independently of alignment/GT data.
+  void inputRtkPvtMeasurement(double ts, double lat, double lon, double alt,
+                              int carr_soln, int diff_soln);
   void inputgt(double ts, double lat, double lon, double alt);
   void inputlla(double ts, double lat, double lon, double alt);
   void processIMUOutput(double dt, const Vector3d &linear_acceleration, const Vector3d &angular_velocity);
@@ -159,6 +162,12 @@ class GNSSProcess
   std::vector<int> diff_holder;
   std::vector<int> float_holder;
   std::vector<Eigen::Vector3d> lla_holder;
+  double latest_rtk_pvt_time = std::numeric_limits<double>::quiet_NaN();
+  Eigen::Vector3d latest_rtk_pvt_ecef = Eigen::Vector3d::Constant(
+      std::numeric_limits<double>::quiet_NaN());
+  int latest_rtk_pvt_carr_soln = 0;
+  int latest_rtk_pvt_diff_soln = 0;
+  bool latest_rtk_pvt_valid = false;
   std::queue<std::vector<ObsPtr>> gnss_msg;
 
   bool invalid_lidar = false;
@@ -214,10 +223,14 @@ class GNSSProcess
   double cp_weight = 1.0;
   // Base/rover RTK controls. The legacy pseudorange/Doppler path remains on
   // the primary signal; use_secondary/use_l5 apply to the DD carrier path.
-  bool use_double_differences = false;
   bool use_dd_pseudorange = false;
+  bool use_dd_carrier_phase = false;
   bool use_secondary = true;
   bool use_l5 = true;
+  bool enable_geometry_free_slip = false;
+  double rtk_geometry_free_slip_threshold = 0.1;
+  bool enable_melbourne_wubbena_slip = false;
+  double rtk_melbourne_wubbena_slip_threshold = 2.0;
   double base_epoch_tolerance = 0.05;
   double rtk_ambiguity_gap_tolerance = 1.5;
   double base_carrier_std_cycles = 0.01;
@@ -318,6 +331,13 @@ class GNSSProcess
     // (reference satellite, subject satellite, RtkSignalBand value).
     using AmbiguityId = std::tuple<uint32_t, uint32_t, uint8_t>;
     std::map<AmbiguityId, AmbiguityState> ambiguities_;
+    struct CycleSlipState
+    {
+      double timestamp = 0.0;
+      double geometry_free_sd_m = 0.0;
+      double melbourne_wubbena_sd_cycles = 0.0;
+    };
+    std::map<uint32_t, CycleSlipState> cycle_slip_states_;
     // Raw ambiguity-key pairs whose integer wide-lane difference is held.
     std::set<std::pair<gtsam::Key, gtsam::Key>> fixed_wide_lanes_;
     // Keep one reference satellite per constellation/band until it disappears.

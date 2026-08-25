@@ -32,8 +32,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=Path,
-        help=("output filename base; saves four files with _3d_trajectories, "
-              "_2d_trajectories, _velocities, and _alignment suffixes"),
+        help=("output filename base; saves plots with _3d_trajectories, "
+              "_2d_trajectories, _velocities, _alignment, and (when GT is "
+              "provided) _errors suffixes"),
     )
     parser.add_argument(
         "--absolute-ecef",
@@ -49,6 +50,17 @@ def parse_args() -> argparse.Namespace:
         "--no-show",
         action="store_true",
         help="do not open an interactive plot window (normally used with --output)",
+    )
+    parser.add_argument(
+        "--start-index",
+        type=int,
+        default=0,
+        help="first CSV data-row index to plot, inclusive (default: 0)",
+    )
+    parser.add_argument(
+        "--end-index",
+        type=int,
+        help="last CSV data-row index boundary, exclusive (default: end of file)",
     )
     parser.add_argument("--dpi", type=int, default=160, help="saved image DPI (default: 160)")
     return parser.parse_args()
@@ -174,7 +186,7 @@ def plot_trajectory(
     reference: np.ndarray = None,
 ) -> None:
     axis.plot(points[:, 0], points[:, 1], points[:, 2], color="tab:blue", linewidth=1.2,
-              label="estimate" if reference is not None else None)
+              label="algorithm estimate")
     if reference is not None:
         axis.plot(reference[:, 0], reference[:, 1], reference[:, 2], color="tab:orange",
                   linewidth=1.2, label="ground truth")
@@ -209,7 +221,7 @@ def plot_trajectory_2d(
     # Plot using selected indices
     axis.plot(points[:, h_idx], points[:, v_idx], color="tab:blue", linewidth=1.2,
             marker='o', markersize=2,  # Add circular markers
-            label="estimate" if reference is not None else None)
+            label="algorithm estimate")
     if reference is not None:
         axis.plot(reference[:, h_idx], reference[:, v_idx], color="tab:orange",
                 linewidth=1.2, marker='o', markersize=2,
@@ -232,6 +244,35 @@ def plot_trajectory_2d(
     axis.set_aspect("equal", adjustable="datalim")
     axis.grid(True, alpha=0.3)
     axis.legend(loc="best")
+
+
+def overlay_rtk_pvt_trajectory(
+    axis_3d: plt.Axes,
+    axis_2d: plt.Axes,
+    points: np.ndarray,
+) -> None:
+    """Overlay receiver PVT ECEF positions expressed in the selected frame."""
+    if len(points) == 0:
+        return
+    axis_3d.plot(
+        points[:, 0], points[:, 1], points[:, 2], color="tab:purple",
+        linewidth=1.2, label="RTK-PVT from ECEF",
+    )
+    axis_3d.scatter(*points[0], color="mediumorchid", marker="^", s=38,
+                    label="RTK-PVT start", depthshade=False)
+    axis_3d.scatter(*points[-1], color="indigo", marker="^", s=38,
+                    label="RTK-PVT end", depthshade=False)
+    axis_3d.legend(loc="best")
+
+    axis_2d.plot(
+        points[:, 0], points[:, 1], color="tab:purple", linewidth=1.2,
+        marker="o", markersize=2, label="RTK-PVT from ECEF",
+    )
+    axis_2d.scatter(points[0, 0], points[0, 1], color="mediumorchid",
+                    marker="^", s=38, label="RTK-PVT start", zorder=3)
+    axis_2d.scatter(points[-1, 0], points[-1, 1], color="indigo",
+                    marker="^", s=38, label="RTK-PVT end", zorder=3)
+    axis_2d.legend(loc="best")
 
 
 def plot_velocity(
@@ -272,6 +313,39 @@ def plot_components(
     axis.legend(loc="best", ncol=2)
 
 
+def plot_position_errors(
+    component_axis: plt.Axes,
+    norm_axis: plt.Axes,
+    elapsed: np.ndarray,
+    error: np.ndarray,
+) -> None:
+    """Plot synchronized estimate-minus-GT position errors and their norms."""
+    for index, (label, color) in enumerate(
+        (("x", "tab:red"), ("y", "tab:green"), ("z", "tab:blue"))
+    ):
+        component_axis.plot(
+            elapsed, error[:, index], label=f"e{label}", color=color,
+            linewidth=1.0,
+        )
+    component_axis.axhline(0.0, color="black", linewidth=0.7, alpha=0.6)
+    component_axis.set_title("Position error components (estimate − GT)")
+    component_axis.set_xlabel("elapsed GNSS time [s]")
+    component_axis.set_ylabel("error [m]")
+    component_axis.grid(True, alpha=0.3)
+    component_axis.legend(loc="best", ncol=3)
+
+    horizontal_error = np.linalg.norm(error[:, :2], axis=1)
+    error_3d = np.linalg.norm(error, axis=1)
+    norm_axis.plot(elapsed, horizontal_error, label="horizontal", linewidth=1.0)
+    norm_axis.plot(elapsed, np.abs(error[:, 2]), label="vertical", linewidth=1.0)
+    norm_axis.plot(elapsed, error_3d, label="3D", color="black", linewidth=1.3)
+    norm_axis.set_title("Position error magnitude")
+    norm_axis.set_xlabel("elapsed GNSS time [s]")
+    norm_axis.set_ylabel("error [m]")
+    norm_axis.grid(True, alpha=0.3)
+    norm_axis.legend(loc="best")
+
+
 def quaternion_to_euler_degrees(quaternion: np.ndarray) -> np.ndarray:
     """Convert w-x-y-z quaternions to ZYX roll, pitch, yaw in degrees."""
     norm = np.linalg.norm(quaternion, axis=1)
@@ -309,6 +383,28 @@ def main() -> None:
     data = np.atleast_1d(data)
     if data.size == 0:
         raise ValueError(f"state CSV contains no data rows: {args.input}")
+
+    if args.start_index < 0:
+        raise ValueError("--start-index must be non-negative")
+    if args.end_index is not None and args.end_index < 0:
+        raise ValueError("--end-index must be non-negative")
+    if args.start_index >= data.size:
+        raise ValueError(
+            f"--start-index {args.start_index} is outside the CSV data range "
+            f"[0, {data.size})"
+        )
+    end_index = data.size if args.end_index is None else min(args.end_index, data.size)
+    if end_index <= args.start_index:
+        raise ValueError(
+            f"empty index range [{args.start_index}, {end_index}); "
+            "--end-index must be greater than --start-index"
+        )
+    original_size = data.size
+    data = data[args.start_index:end_index]
+    print(
+        f"Plotting CSV data-row indices [{args.start_index}, {end_index}) "
+        f"({data.size} of {original_size} rows)"
+    )
 
     required = (
         "timestamp_lidar_s",
@@ -353,6 +449,7 @@ def main() -> None:
     alignment_figure, (anchor_axis, alignment_axis) = plt.subplots(
         1, 2, figsize=(15, 7), constrained_layout=True
     )
+    error_figure = None
 
     plot_trajectory(
         local_trajectory_axis,
@@ -406,6 +503,34 @@ def main() -> None:
 
         plotted_ecef = ecef_position if args.absolute_ecef else estimate_local_from_ecef
         plotted_gt = None
+        plotted_rtk_pvt = None
+        pvt_columns = (
+            "rtk_pvt_valid", "rtk_pvt_timestamp_gpst_s",
+            "rtk_pvt_ecef_x_m", "rtk_pvt_ecef_y_m", "rtk_pvt_ecef_z_m",
+        )
+        if set(pvt_columns).issubset(available_columns):
+            pvt_timestamp_all = np.asarray(
+                data["rtk_pvt_timestamp_gpst_s"], dtype=float
+            )
+            pvt_ecef_all = np.column_stack([
+                data[f"rtk_pvt_ecef_{axis}_m"] for axis in "xyz"
+            ]).astype(float)
+            pvt_mask = (
+                (np.asarray(data["rtk_pvt_valid"], dtype=int) == 1)
+                & np.isfinite(pvt_timestamp_all)
+                & np.all(np.isfinite(pvt_ecef_all), axis=1)
+            )
+            if np.any(pvt_mask):
+                pvt_timestamp = pvt_timestamp_all[pvt_mask]
+                pvt_ecef = pvt_ecef_all[pvt_mask]
+                # State rows may repeat the most recent PVT measurement.
+                # Retain one point per receiver epoch for a clean trajectory.
+                _, unique_indices = np.unique(pvt_timestamp, return_index=True)
+                pvt_ecef = pvt_ecef[np.sort(unique_indices)]
+                plotted_rtk_pvt = (
+                    pvt_ecef if args.absolute_ecef else
+                    (pvt_ecef - ecef_anchor) @ ecef_from_local
+                )
         if args.ground_truth:
             if not args.ground_truth.is_file():
                 raise FileNotFoundError(f"ground-truth file does not exist: {args.ground_truth}")
@@ -420,8 +545,39 @@ def main() -> None:
             ])
             plotted_gt = (matched_gt_ecef if args.absolute_ecef else
                           (matched_gt_ecef - ecef_anchor) @ ecef_from_local)
+            # A rigid rotation does not change the error norm. Express the
+            # components in the same frame selected for trajectory plotting.
+            position_error = plotted_ecef - plotted_gt
+            error_figure, (error_component_axis, error_norm_axis) = plt.subplots(
+                2, 1, figsize=(13, 9), constrained_layout=True, sharex=True
+            )
+            plot_position_errors(
+                error_component_axis,
+                error_norm_axis,
+                timestamp_ecef - timestamp_ecef[0],
+                position_error,
+            )
+            horizontal_error = np.linalg.norm(position_error[:, :2], axis=1)
+            error_3d = np.linalg.norm(position_error, axis=1)
+            print(
+                "Position error statistics [m]: "
+                f"RMSE xyz=({np.sqrt(np.mean(position_error[:, 0] ** 2)):.3f}, "
+                f"{np.sqrt(np.mean(position_error[:, 1] ** 2)):.3f}, "
+                f"{np.sqrt(np.mean(position_error[:, 2] ** 2)):.3f}), "
+                f"horizontal={np.sqrt(np.mean(horizontal_error ** 2)):.3f}, "
+                f"3D={np.sqrt(np.mean(error_3d ** 2)):.3f}, "
+                f"3D max={np.max(error_3d):.3f}"
+            )
+        comparison_names = []
+        if plotted_gt is not None:
+            comparison_names.append("ground truth")
+        if plotted_rtk_pvt is not None:
+            comparison_names.append("RTK-PVT")
+        comparison = (
+            " and " + " + ".join(comparison_names) if comparison_names else ""
+        )
         title = "ECEF trajectory (absolute)" if args.absolute_ecef else (
-            "ECEF estimate and ground truth expressed in the local frame\n"
+            f"ECEF estimate{comparison} expressed in the local frame\n"
             f"using final E(0) = [{ecef_anchor[0]:.3f}, "
             f"{ecef_anchor[1]:.3f}, {ecef_anchor[2]:.3f}] m"
         )
@@ -440,6 +596,15 @@ def main() -> None:
             (f"{prefix} x [m]", f"{prefix} y [m]"),
             plotted_gt,
         )
+        if plotted_rtk_pvt is not None:
+            overlay_rtk_pvt_trajectory(
+                ecef_trajectory_axis, ecef_trajectory_2d_axis,
+                plotted_rtk_pvt,
+            )
+            set_equal_3d_axes(
+                ecef_trajectory_axis,
+                np.vstack((plotted_ecef, plotted_rtk_pvt)),
+            )
         plot_velocity(
             ecef_velocity_axis,
             timestamp_ecef - timestamp_ecef[0],
@@ -486,7 +651,7 @@ def main() -> None:
                 alignment[alignment_mask]
             )
             plot_components(
-                anchor_axis, elapsed_alignment, anchor[alignment_mask],
+                anchor_axis, elapsed_alignment, anchor[alignment_mask] - anchor[alignment_mask][0],
                 ("x", "y", "z"), "E(0) ECEF anchor", "ECEF position [m]",
             )
             plot_components(
@@ -507,12 +672,14 @@ def main() -> None:
             axis.text(0.5, 0.5, "Not recorded in this CSV", ha="center",
                       va="center", transform=axis.transAxes)
 
-    figures = (
+    figures = [
         (trajectory_3d_figure, "3d_trajectories", "3D trajectories"),
         (trajectory_2d_figure, "2d_trajectories", "2D trajectories"),
         (velocity_figure, "velocities", "Velocities"),
         (alignment_figure, "alignment", "ECEF anchor and alignment"),
-    )
+    ]
+    if error_figure is not None:
+        figures.append((error_figure, "errors", "Position errors"))
     for figure, _, title in figures:
         figure.suptitle(f"LIGO {title} — {args.input.name}", fontsize=14)
     if args.output:

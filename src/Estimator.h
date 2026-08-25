@@ -76,11 +76,11 @@ extern int scan_count;
 extern V3D Lidar_T_wrt_IMU; //(Zero3d);
 extern M3D Lidar_R_wrt_IMU; //(Eye3d);
 
-Eigen::Matrix<double, 24, 24> process_noise_cov_output();
+Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF> process_noise_cov_output();
 
-Eigen::Matrix<double, 24, 1> get_f_output(state_output &s, const input_ikfom &in);
+Eigen::Matrix<double, STATE_OUTPUT_DOF, 1> get_f_output(state_output &s, const input_ikfom &in);
 
-Eigen::Matrix<double, 24, 24> df_dx_output(state_output &s, const input_ikfom &in, double delta_t);
+Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF> df_dx_output(state_output &s, const input_ikfom &in, double delta_t);
 
 void h_model_output(state_output &s, Eigen::Matrix3d cov_p, Eigen::Matrix3d cov_R, esekfom::dyn_share_modified<double> &ekfom_data);
 

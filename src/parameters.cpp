@@ -86,6 +86,9 @@ std::vector<double> gravity_init, gravity;
 std::vector<double> extrinT(3, 0.0), extrinT_gnss(3, 0.0);
 std::vector<double> extrinR(9, 0.0), extrinR_gnss(9, 0.0);
 bool   runtime_pos_log, pcd_save_en, path_en;
+bool online_calibrate_lidar_extrinsics = false;
+double lidar_extrinsic_rotation_prior_deg = 1.0;
+double lidar_extrinsic_translation_prior_m = 0.05;
 bool   scan_pub_en, scan_body_pub_en;
 shared_ptr<Preprocess> p_pre;
 // shared_ptr<LI_Init> Init_LI;
@@ -167,6 +170,12 @@ void readParameters(ros::NodeHandle &nh)
   nh.param<std::vector<double>>("mapping/gravity_init", gravity_init, std::vector<double>());
   nh.param<std::vector<double>>("mapping/extrinsic_T", extrinT, std::vector<double>());
   nh.param<std::vector<double>>("mapping/extrinsic_R", extrinR, std::vector<double>());
+  nh.param<bool>("mapping/online_calibrate_extrinsics",
+                 online_calibrate_lidar_extrinsics, false);
+  nh.param<double>("mapping/extrinsic_rotation_prior_deg",
+                   lidar_extrinsic_rotation_prior_deg, 1.0);
+  nh.param<double>("mapping/extrinsic_translation_prior_m",
+                   lidar_extrinsic_translation_prior_m, 0.05);
   nh.param<bool>("odometry/publish_odometry_without_downsample", publish_odometry_without_downsample, false);
   nh.param<bool>("publish/path_en",path_en, true);
   nh.param<bool>("publish/scan_publish_en",scan_pub_en,1);
@@ -205,10 +214,20 @@ void readParameters(ros::NodeHandle &nh)
     {
         nh.param<double>("gnss/psr_dopp_weight",p_gnss->relative_sqrt_info, 10);
         nh.param<double>("gnss/cp_weight",p_gnss->cp_weight, 0.1);
-        nh.param<bool>("gnss/use_double_differences", p_gnss->use_double_differences, false);
-        nh.param<bool>("gnss/use_dd_pseudorange", p_gnss->use_dd_pseudorange, false);
+        nh.param<bool>("gnss/use_dd_pseudorange",
+                       p_gnss->use_dd_pseudorange, false);
+        nh.param<bool>("gnss/use_dd_carrier_phase",
+                       p_gnss->use_dd_carrier_phase, false);
         nh.param<bool>("gnss/use_secondary", p_gnss->use_secondary, true);
         nh.param<bool>("gnss/use_l5", p_gnss->use_l5, true);
+        nh.param<bool>("gnss/enable_geometry_free_slip",
+                       p_gnss->enable_geometry_free_slip, false);
+        nh.param<double>("gnss/rtk_geometry_free_slip_threshold",
+                         p_gnss->rtk_geometry_free_slip_threshold, 0.1);
+        nh.param<bool>("gnss/enable_melbourne_wubbena_slip",
+                       p_gnss->enable_melbourne_wubbena_slip, false);
+        nh.param<double>("gnss/rtk_melbourne_wubbena_slip_threshold",
+                         p_gnss->rtk_melbourne_wubbena_slip_threshold, 2.0);
         nh.param<double>("gnss/base_epoch_tolerance", p_gnss->base_epoch_tolerance, 0.05);
         nh.param<double>("gnss/rtk_ambiguity_gap_tolerance", p_gnss->rtk_ambiguity_gap_tolerance, 1.5);
         nh.param<double>("gnss/base_carrier_std_cycles", p_gnss->base_carrier_std_cycles, 0.01);
@@ -247,7 +266,7 @@ void readParameters(ros::NodeHandle &nh)
                          p_gnss->rtk_satellite_obstruction_min_range, 2.0);
         std::string base_station_file;
         nh.param<string>("gnss/base_station_file", base_station_file, "2026-Aug-02_001813");
-        if (p_gnss->use_double_differences)
+        if (p_gnss->use_dd_pseudorange || p_gnss->use_dd_carrier_phase)
         {
             p_gnss->loadBaseStationFile(LOCAL_FILE_DIR(base_station_file));
         }
@@ -274,6 +293,9 @@ void readParameters(ros::NodeHandle &nh)
             time_diff_gnss_local = gnss_local_time_diff;
         }
         nh.param<double>("gnss/gnss_elevation_thres",p_gnss->p_assign->gnss_elevation_threshold, 30.0);
+        nh.param<int>("gnss/max_satellites", p_gnss->p_assign->max_satellites, 15);
+        nh.param<double>("gnss/azimuth_sector_degrees",
+                         p_gnss->p_assign->azimuth_sector_degrees, 18.0);
         nh.param<double>("gnss/prior_noise",p_gnss->p_assign->prior_noise, 0.010);
         nh.param<double>("gnss/marg_noise",p_gnss->p_assign->marg_noise, 0.010);
         nh.param<double>("gnss/b_acc_noise",p_gnss->pre_integration->acc_w, 0.10);
@@ -376,9 +398,14 @@ void open_file()
             "ecef_gravity_x_mps2,ecef_gravity_y_mps2,ecef_gravity_z_mps2,"
             "anchor_e0_x_m,anchor_e0_y_m,anchor_e0_z_m,"
             "alignment_p0_q_w,alignment_p0_q_x,alignment_p0_q_y,alignment_p0_q_z,"
+            "lidar_imu_t_x_m,lidar_imu_t_y_m,lidar_imu_t_z_m,"
+            "lidar_imu_q_w,lidar_imu_q_x,lidar_imu_q_y,lidar_imu_q_z,"
             "input_satellites,valid_satellites,rtk_candidate_satellites,"
             "gnss_initialized,gnss_updated,rtk_fix_status,lambda_ratio,"
-            "float_ambiguities,fixed_ambiguities,dd_factors_total\n";
+            "float_ambiguities,fixed_ambiguities,dd_factors_total,"
+            "rtk_pvt_valid,rtk_pvt_timestamp_gpst_s,"
+            "rtk_pvt_ecef_x_m,rtk_pvt_ecef_y_m,rtk_pvt_ecef_z_m,"
+            "rtk_pvt_carr_soln,rtk_pvt_diff_soln\n";
         fout_state.setf(ios::fixed, ios::floatfield);
         fout_state.precision(9);
     }
@@ -432,10 +459,18 @@ void cout_state_to_file(Eigen::Vector3d &pos_lla)
     }
 }
 
-void reset_cov_output(Eigen::Matrix<double, 24, 24> & P_init_output)
+void reset_cov_output(Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF> & P_init_output)
 {
-    P_init_output = MD(24, 24)::Identity() * 0.01;
+    P_init_output = Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF>::Identity() * 0.01;
     P_init_output.block<3, 3>(15, 15) = MD(3,3)::Identity() * 0.0001;
     // P_init_output.block<6, 6>(6, 6) = MD(6,6)::Identity() * 0.0001;
     P_init_output.block<6, 6>(18, 18) = MD(6,6)::Identity() * 0.001;
+    const double rotation_sigma = online_calibrate_lidar_extrinsics
+        ? lidar_extrinsic_rotation_prior_deg * M_PI / 180.0 : 1.0e-6;
+    const double translation_sigma = online_calibrate_lidar_extrinsics
+        ? lidar_extrinsic_translation_prior_m : 1.0e-6;
+    P_init_output.block<3, 3>(24, 24) =
+        MD(3,3)::Identity() * rotation_sigma * rotation_sigma;
+    P_init_output.block<3, 3>(27, 27) =
+        MD(3,3)::Identity() * translation_sigma * translation_sigma;
 }

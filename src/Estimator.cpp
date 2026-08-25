@@ -58,7 +58,7 @@ std::vector<M3D> crossmat_list;
 int effct_feat_num = 0;
 int k = 0;
 int idx = -1;
-esekfom::esekf<state_output, 24, input_ikfom> kf_output;
+esekfom::esekf<state_output, STATE_OUTPUT_DOF, input_ikfom> kf_output;
 double G_m_s2 = 9.81;
 input_ikfom input_in;
 V3D angvel_avr, acc_avr, acc_avr_norm;
@@ -78,9 +78,9 @@ Eigen::Matrix<double, 19, 19> process_noise_cov_input()
 	return cov;
 }
 
-Eigen::Matrix<double, 24, 24> process_noise_cov_output()
+Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF> process_noise_cov_output()
 {
-	Eigen::Matrix<double, 24, 24> cov;
+	Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF> cov;
 	cov.setZero();
 	cov.block<3, 3>(6, 6).diagonal() << vel_cov, vel_cov, vel_cov;
 	cov.block<3, 3>(9, 9).diagonal() << gyr_cov_output, gyr_cov_output, gyr_cov_output;
@@ -90,9 +90,9 @@ Eigen::Matrix<double, 24, 24> process_noise_cov_output()
 	return cov;
 }
 
-Eigen::Matrix<double, 24, 1> get_f_output(state_output &s, const input_ikfom &in)
+Eigen::Matrix<double, STATE_OUTPUT_DOF, 1> get_f_output(state_output &s, const input_ikfom &in)
 {
-	Eigen::Matrix<double, 24, 1> res = Eigen::Matrix<double, 24, 1>::Zero();
+	Eigen::Matrix<double, STATE_OUTPUT_DOF, 1> res = Eigen::Matrix<double, STATE_OUTPUT_DOF, 1>::Zero();
 	vect3 a_inertial = s.rot * s.acc; // .normalized()
 	for(int i = 0; i < 3; i++ ){
 		res(i) = s.vel[i];
@@ -102,9 +102,9 @@ Eigen::Matrix<double, 24, 1> get_f_output(state_output &s, const input_ikfom &in
 	return res;
 }
 
-Eigen::Matrix<double, 24, 24> df_dx_output(state_output &s, const input_ikfom &in, double delta_t)
+Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF> df_dx_output(state_output &s, const input_ikfom &in, double delta_t)
 {
-	Eigen::Matrix<double, 24, 24> cov = Eigen::Matrix<double, 24, 24>::Identity();
+	Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF> cov = Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF>::Identity();
 
 	SO3 delta_R;
 	Eigen::MatrixXd Jacob;
@@ -136,7 +136,13 @@ void h_model_output(state_output &s, Eigen::Matrix3d cov_p, Eigen::Matrix3d cov_
 	{
 		PointType &point_body_j  = feats_down_body->points[idx+j+1];
 		PointType &point_world_j = feats_down_world->points[idx+j+1];
-		pointBodyToWorld(&point_body_j, &point_world_j); 
+		const V3D point_lidar(point_body_j.x, point_body_j.y, point_body_j.z);
+		const V3D point_imu = s.offset_R_L_I * point_lidar + s.offset_T_L_I;
+		const V3D point_world = s.rot * point_imu + s.pos;
+		point_world_j.x = point_world.x();
+		point_world_j.y = point_world.y();
+		point_world_j.z = point_world.z();
+		point_world_j.intensity = point_body_j.intensity;
 		V3D p_body = pbody_list[idx+j+1];
 		double p_norm = p_body.norm();
 		V3D p_world;
@@ -176,8 +182,7 @@ void h_model_output(state_output &s, Eigen::Matrix3d cov_p, Eigen::Matrix3d cov_
 	}
 	ekfom_data.M_Noise = laser_point_cov;
 	// double sqrt_laser_noise = sqrt(laser_point_cov);
-	ekfom_data.h_x.resize(effect_num_k, 6);
-	ekfom_data.h_x = Eigen::MatrixXd::Zero(effect_num_k, 6); // 12);
+	ekfom_data.h_x = Eigen::MatrixXd::Zero(effect_num_k, STATE_OUTPUT_DOF);
 	ekfom_data.z.resize(effect_num_k);
 	// ekfom_data.z_R.resize(effect_num_k);
 	int m = 0;
@@ -194,12 +199,25 @@ void h_model_output(state_output &s, Eigen::Matrix3d cov_p, Eigen::Matrix3d cov_
 			V3D norm_vec(normvec->points[j].x, normvec->points[j].y, normvec->points[j].z);
 			
 			// {   
-				M3D point_crossmat = crossmat_list[idx+j+1];
+				const V3D point_lidar = pbody_list[idx+j+1];
+				const V3D point_imu = s.offset_R_L_I * point_lidar +
+				    s.offset_T_L_I;
+				M3D point_crossmat;
+				point_crossmat << SKEW_SYM_MATRX(point_imu);
 				V3D C(s.rot.transpose() * norm_vec); // conjugate().normalized()
 				V3D A(point_crossmat * C);
+				M3D lidar_crossmat;
+				lidar_crossmat << SKEW_SYM_MATRX(point_lidar);
+				const V3D B = lidar_crossmat *
+				    (s.offset_R_L_I.transpose() * C);
 
 				if (std::fabs(norm_vec(2)) > 0.9) A = A.normalized(); // if (A.norm() > 1.0 && std::fabs(norm_vec(2)) > 0.9) 
-				ekfom_data.h_x.block<1, 6>(m, 0) << norm_vec(0), norm_vec(1), norm_vec(2), VEC_FROM_ARRAY(A); //, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0;
+				ekfom_data.h_x.block<1, 6>(m, 0) << norm_vec(0), norm_vec(1), norm_vec(2), VEC_FROM_ARRAY(A);
+				if (online_calibrate_lidar_extrinsics)
+				{
+					ekfom_data.h_x.block<1, 3>(m, 24) = B.transpose();
+					ekfom_data.h_x.block<1, 3>(m, 27) = C.transpose();
+				}
 			// }
 			ekfom_data.z(m) = -norm_vec(0) * feats_down_world->points[idx+j+1].x -norm_vec(1) * feats_down_world->points[idx+j+1].y -norm_vec(2) * feats_down_world->points[idx+j+1].z-normvec->points[j].intensity;
 			
@@ -329,7 +347,9 @@ void pointBodyToWorld(PointType const * const pi, PointType * const po)
 	{
 		// if (!use_imu_as_input)
 		{
-			p_global = kf_output.x_.rot * (Lidar_R_wrt_IMU * p_body + Lidar_T_wrt_IMU) + kf_output.x_.pos; // .normalized()
+			p_global = kf_output.x_.rot *
+			    (kf_output.x_.offset_R_L_I * p_body +
+			     kf_output.x_.offset_T_L_I) + kf_output.x_.pos;
 		}
 	}
 

@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 enum class RtkSignalBand : uint8_t
@@ -150,6 +151,37 @@ inline bool rtkArcIsContinuous(double previous_timestamp,
 {
   return previous_timestamp > 0.0 && current_timestamp >= previous_timestamp &&
          current_timestamp - previous_timestamp <= gap_tolerance_seconds;
+}
+
+inline double rtkGeometryFreeMeters(double primary_carrier_cycles,
+                                    double primary_frequency_hz,
+                                    double secondary_carrier_cycles,
+                                    double secondary_frequency_hz)
+{
+  return primary_carrier_cycles * LIGHT_SPEED / primary_frequency_hz -
+         secondary_carrier_cycles * LIGHT_SPEED / secondary_frequency_hz;
+}
+
+inline double rtkMelbourneWubbenaCycles(
+    double primary_carrier_cycles, double primary_pseudorange_m,
+    double primary_frequency_hz, double secondary_carrier_cycles,
+    double secondary_pseudorange_m, double secondary_frequency_hz)
+{
+  const double frequency_difference =
+      primary_frequency_hz - secondary_frequency_hz;
+  if (!std::isfinite(frequency_difference) ||
+      std::abs(frequency_difference) < kRtkFrequencyToleranceHz)
+    return std::numeric_limits<double>::quiet_NaN();
+  const double wide_lane_wavelength =
+      LIGHT_SPEED / std::abs(frequency_difference);
+  const double wide_lane_phase_m =
+      LIGHT_SPEED * (primary_carrier_cycles - secondary_carrier_cycles) /
+      frequency_difference;
+  const double narrow_lane_code_m =
+      (primary_frequency_hz * primary_pseudorange_m +
+       secondary_frequency_hz * secondary_pseudorange_m) /
+      (primary_frequency_hz + secondary_frequency_hz);
+  return (wide_lane_phase_m - narrow_lane_code_m) / wide_lane_wavelength;
 }
 
 // Convert the receiver and base carrier-phase uncertainties to the variance

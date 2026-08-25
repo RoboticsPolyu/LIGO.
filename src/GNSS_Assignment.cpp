@@ -339,6 +339,15 @@ void GNSSAssignment::rinex2ephems(const std::string &rinex_filepath, std::map<ui
 
 void GNSSAssignment::processGNSSBase(const std::vector<ObsPtr> &gnss_meas, std::vector<double> &psr_meas, std::vector<ObsPtr> &valid_meas, std::vector<EphemBasePtr> &valid_ephems, bool gnss_ready, Eigen::Vector3d ecef_pos, double last_gnss_time_process)
 {
+  struct AcceptedSatellite
+  {
+    ObsPtr observation;
+    EphemBasePtr ephemeris;
+    double smoothed_pseudorange = 0.0;
+    double azimuth_rad = std::numeric_limits<double>::quiet_NaN();
+    double quality_score = std::numeric_limits<double>::infinity();
+  };
+  std::vector<AcceptedSatellite> accepted;
   for (auto obs : gnss_meas)
   {
     // filter according to system
@@ -352,12 +361,25 @@ void GNSSAssignment::processGNSSBase(const std::vector<ObsPtr> &gnss_meas, std::
     freq_idx_ = -1;
     double freq = rtkNavigationFrequency(obs, &freq_idx_);
     if (freq_idx_ < 0)   continue; // no primary or supported fallback signal
+    const size_t frequency_index = static_cast<size_t>(freq_idx_);
+    if (frequency_index >= obs->psr.size() ||
+        frequency_index >= obs->dopp.size() ||
+        frequency_index >= obs->cp.size() ||
+        frequency_index >= obs->psr_std.size() ||
+        frequency_index >= obs->dopp_std.size() ||
+        frequency_index >= obs->cp_std.size())
+      continue;
     // printf("cn0:%f\n", obs->CN0[freq_idx_]);
     // fout_std << setw(20) << obs_time << " " << sys << " " << obs->sat << " " << obs->psr_std[freq_idx_] << " " << obs->dopp_std[freq_idx_] * LIGHT_SPEED / freq << " " << obs->cp_std[freq_idx_] * LIGHT_SPEED / freq << endl;
     // printf("%f,%f,%f\n", obs->psr[freq_idx_], obs->dopp[freq_idx_] * LIGHT_SPEED / freq, LIGHT_SPEED / freq);
     // num_std++;
     // ave_std = double(num_std - 1) / double(num_std) * ave_std + 1 / double(num_std) * obs->psr_std[freq_idx_];
     double dis_integer = obs->cp[freq_idx_] * LIGHT_SPEED / freq - obs->psr[freq_idx_];
+    // Hatch divergence statistics must be independent for every satellite.
+    // Sharing these accumulators makes one constellation reset another one's
+    // smoothing arc simply because observations are processed sequentially.
+    double &sum_d = hatch_sum_d[obs->sat];
+    double &sum_d2 = hatch_sum_d2[obs->sat];
     if (gnss_ready)
     {
         if (obs->psr_std[freq_idx_]  > gnss_psr_std_threshold ||
@@ -462,7 +484,16 @@ void GNSSAssignment::processGNSSBase(const std::vector<ObsPtr> &gnss_meas, std::
         if (sat_track_status[obs->sat] > 1) // problem!
         {
             // if (obs->status[freq_idx_])
-            if (fabs(dis_integer) > 6 * sqrt(sum_d2 / sat_track_status[obs->sat] - sum_d * sum_d / sat_track_status[obs->sat] / sat_track_status[obs->sat])) // ?
+            // sat_track_status was incremented for the current epoch above;
+            // the accumulators still contain only the preceding samples.
+            const double sample_count = sat_track_status[obs->sat] - 1.0;
+            const double mean_d = sum_d / sample_count;
+            const double variance = std::max(
+                0.0, sum_d2 / sample_count - mean_d * mean_d);
+            // A one-metre standard-deviation floor prevents a zero-variance
+            // two-sample start from resetting on harmless receiver noise.
+            const double gate = 6.0 * std::max(std::sqrt(variance), 1.0);
+            if (fabs(dis_integer - mean_d) > gate)
             {
                 sat_track_status[obs->sat] = 1;
                 sat_track_last_time[obs->sat] = obs_time;
@@ -550,6 +581,7 @@ void GNSSAssignment::processGNSSBase(const std::vector<ObsPtr> &gnss_meas, std::
       // filter by tracking status
       LOG_IF(FATAL, freq_idx_ < 0) << "No navigation observation found.\n";
       
+      double satellite_azimuth = std::numeric_limits<double>::quiet_NaN();
       // filter by elevation angle
       if (gnss_ready) // && !quick_it) // gnss initialization is completed, then filter the sat by elevation angle // need to be defined
       {
@@ -565,11 +597,60 @@ void GNSSAssignment::processGNSSBase(const std::vector<ObsPtr> &gnss_meas, std::
         //   std::cout << "check angle:" << azel[0] << ";" << azel[1] << std::endl;
           if (azel[1] < gnss_elevation_threshold*M_PI/180.0)
               continue;
+          satellite_azimuth = azel[0];
       }
-      psr_meas.push_back(hatch_filter_meas[obs->sat]); // obs->psr[freq_idx_]); // 
-    //   obs->psr[freq_idx_] = hatch_filter_meas[obs->sat];
-      valid_meas.push_back(obs);
-      valid_ephems.push_back(best_ephem);
+      const double quality_score = obs->psr_std[freq_idx_] +
+          obs->dopp_std[freq_idx_] + obs->cp_std[freq_idx_];
+      accepted.push_back({obs, best_ephem, hatch_filter_meas[obs->sat],
+                          satellite_azimuth, quality_score});
+  }
+
+  // Deterministic spatial selection. First retain the best-quality satellite
+  // in every azimuth sector, then fill remaining slots globally by quality.
+  // This restores the intended geometry diversity without depending on the
+  // observation order in the ROS message.
+  std::vector<size_t> ranked(accepted.size());
+  std::iota(ranked.begin(), ranked.end(), 0);
+  std::stable_sort(ranked.begin(), ranked.end(),
+      [&](size_t lhs, size_t rhs)
+      {
+        if (accepted[lhs].quality_score != accepted[rhs].quality_score)
+          return accepted[lhs].quality_score < accepted[rhs].quality_score;
+        return accepted[lhs].observation->sat < accepted[rhs].observation->sat;
+      });
+
+  const size_t limit = max_satellites > 0
+      ? std::min(static_cast<size_t>(max_satellites), accepted.size())
+      : accepted.size();
+  std::vector<size_t> selected;
+  std::set<int> occupied_sectors;
+  std::set<size_t> selected_indices;
+  if (gnss_ready && azimuth_sector_degrees > 0.0)
+  {
+    const double sector_width = azimuth_sector_degrees * M_PI / 180.0;
+    for (const size_t index : ranked)
+    {
+      if (selected.size() >= limit) break;
+      if (!std::isfinite(accepted[index].azimuth_rad)) continue;
+      double azimuth = std::fmod(accepted[index].azimuth_rad, 2.0 * M_PI);
+      if (azimuth < 0.0) azimuth += 2.0 * M_PI;
+      const int sector = static_cast<int>(std::floor(azimuth / sector_width));
+      if (!occupied_sectors.insert(sector).second) continue;
+      selected.push_back(index);
+      selected_indices.insert(index);
+    }
+  }
+  for (const size_t index : ranked)
+  {
+    if (selected.size() >= limit) break;
+    if (!selected_indices.insert(index).second) continue;
+    selected.push_back(index);
+  }
+  for (const size_t index : selected)
+  {
+    psr_meas.push_back(accepted[index].smoothed_pseudorange);
+    valid_meas.push_back(accepted[index].observation);
+    valid_ephems.push_back(accepted[index].ephemeris);
   }
 }
 

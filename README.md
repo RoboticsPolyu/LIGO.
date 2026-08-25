@@ -103,7 +103,8 @@ source ~/catkin_ws/devel/setup.bash
 
 ### Base-station carrier data (float/fixed RTK)
 
-Set `gnss/use_double_differences: true` and `gnss/base_station_file` in the
+Enable `gnss/use_dd_pseudorange` and/or `gnss/use_dd_carrier_phase`, and set
+`gnss/base_station_file` in the
 selected YAML file to add base/rover double-difference carrier factors. The
 path is resolved under `Data/` and may name a RINEX 3.x observation file, a
 ZIP archive containing an observation file, or a directory of such files and

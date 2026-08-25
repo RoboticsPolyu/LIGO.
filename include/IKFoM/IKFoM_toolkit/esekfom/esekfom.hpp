@@ -169,6 +169,7 @@ public:
 			}
 			Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> z = dyn_share.z;
 			Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> h_x = dyn_share.h_x;
+			const int active_state_columns = h_x.cols();
 			dof_Measurement = h_x.rows();
 			m_noise = dyn_share.M_Noise;
 
@@ -177,8 +178,8 @@ public:
 			Matrix<scalar_type, n, Eigen::Dynamic> K_;
 			if(n > dof_Measurement)
 			{
-				PHT = P_. template block<n, 6>(0, 0) * h_x.transpose();
-				HPHT = h_x * PHT.topRows(6);
+				PHT = P_.block(0, 0, n, active_state_columns) * h_x.transpose();
+				HPHT = h_x * PHT.topRows(active_state_columns);
 				for (int m = 0; m < dof_Measurement; m++)
 				{
 					HPHT(m, m) += m_noise; // dyn_share.m_noise;
@@ -187,11 +188,11 @@ public:
 			}
 			else
 			{
-				Matrix<scalar_type, 6, 6> HTH = m_noise * h_x.transpose() * h_x; // 
+				Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> HTH = m_noise * h_x.transpose() * h_x;
 				Matrix<scalar_type, n, n> P_inv = P_.inverse();
-				P_inv.template block<6, 6>(0, 0) += HTH;
+				P_inv.block(0, 0, active_state_columns, active_state_columns) += HTH;
 				P_inv = P_inv.inverse();
-				K_ = P_inv.template block<n, 6>(0, 0) * h_x.transpose() * m_noise;
+				K_ = P_inv.block(0, 0, n, active_state_columns) * h_x.transpose() * m_noise;
 			}
 			Matrix<scalar_type, n, 1> dx_ = K_ * z; // - h) + (K_x - Matrix<scalar_type, n, n>::Identity()) * dx_new; 
 			// state x_before = x_;
@@ -207,7 +208,7 @@ public:
 			x_.boxplus(dx_);
 			
 			{
-				P_ = P_ - K_*h_x*P_. template block<6, n>(0, 0);
+				P_ = P_ - K_ * h_x * P_.block(0, 0, active_state_columns, n);
 			}
 
 			// P_.template block<3, n>(3, 0) = L_ * P_.template block<3, n>(3, 0);
@@ -226,8 +227,8 @@ public:
 
 			Matrix<scalar_type, 6, 1> z = dyn_share.z_IMU;
 
-			Matrix<double, 24, 6> PHT;
-            Matrix<double, 6, 24> HP;
+			Matrix<double, n, 6> PHT;
+            Matrix<double, 6, n> HP;
             Matrix<double, 6, 6> HPHT;
 			PHT.setZero();
 			HP.setZero();
@@ -248,7 +249,7 @@ public:
 				}
 				HPHT(l_, l_) += dyn_share.R_IMU(l_); //, l);
 			}
-        	Eigen::Matrix<double, 24, 6> K = PHT * HPHT.inverse(); 
+            Eigen::Matrix<double, n, 6> K = PHT * HPHT.inverse();
                                     
             Matrix<scalar_type, n, 1> dx_ = K * z; 
 

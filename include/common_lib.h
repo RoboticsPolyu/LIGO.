@@ -70,6 +70,8 @@ MTK_BUILD_MANIFOLD(state_output,
 ((vect3, gravity))
 ((vect3, bg))
 ((vect3, ba))
+((SO3, offset_R_L_I))
+((vect3, offset_T_L_I))
 );
 
 MTK_BUILD_MANIFOLD(input_ikfom,
@@ -92,7 +94,8 @@ MTK_BUILD_MANIFOLD(process_noise_output,
 ((vect3, nba))
 );
 
-extern esekfom::esekf<state_output, 24, input_ikfom> kf_output;
+constexpr int STATE_OUTPUT_DOF = 30;
+extern esekfom::esekf<state_output, STATE_OUTPUT_DOF, input_ikfom> kf_output;
 extern double G_m_s2;
 
 #define PI_M (3.14159265358)

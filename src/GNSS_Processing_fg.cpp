@@ -203,6 +203,12 @@ void GNSSProcess::Reset()
   pvt_holder.clear();
   diff_holder.clear();
   float_holder.clear();
+  latest_rtk_pvt_time = std::numeric_limits<double>::quiet_NaN();
+  latest_rtk_pvt_ecef = Eigen::Vector3d::Constant(
+      std::numeric_limits<double>::quiet_NaN());
+  latest_rtk_pvt_carr_soln = 0;
+  latest_rtk_pvt_diff_soln = 0;
+  latest_rtk_pvt_valid = false;
   first_lla_pvt.setZero();
   first_xyz_ecef_pvt.setZero();
   p_assign->change_ext = 1;
@@ -216,8 +222,8 @@ void GNSSProcess::Reset()
   p_assign->gtSAMgraph.resize(0); 
   p_assign->initialEstimate.clear();
   p_assign->isamCurrentEstimate.clear();
-  p_assign->sum_d = 0;
-  p_assign->sum_d2 = 0;
+  p_assign->hatch_sum_d.clear();
+  p_assign->hatch_sum_d2.clear();
   // p_assign->hatch_filter_meas = 0;
   // p_assign->last_cp = 0;
   // index_delete = 0;
@@ -225,6 +231,7 @@ void GNSSProcess::Reset()
   p_assign->factor_id_frame.clear();
   id_accumulate = 0;
   ambiguities_.clear();
+  cycle_slip_states_.clear();
   fixed_wide_lanes_.clear();
   reference_satellites_.clear();
   raw_satellite_directions_.clear();
@@ -312,6 +319,24 @@ void GNSSProcess::inputpvt(double ts, double lat, double lon, double alt, int fl
   float_holder.push_back(float_sol);
 }
 
+void GNSSProcess::inputRtkPvtMeasurement(double ts, double lat, double lon,
+                                         double alt, int carr_soln,
+                                         int diff_soln)
+{
+  const Eigen::Vector3d lla(lat, lon, alt);
+  const Eigen::Vector3d ecef = geo2ecef(lla);
+  if (!std::isfinite(ts) || !ecef.allFinite())
+  {
+    ROS_WARN_THROTTLE(5.0, "Ignoring non-finite RTK-PVT measurement");
+    return;
+  }
+  latest_rtk_pvt_time = ts;
+  latest_rtk_pvt_ecef = ecef;
+  latest_rtk_pvt_carr_soln = carr_soln;
+  latest_rtk_pvt_diff_soln = diff_soln;
+  latest_rtk_pvt_valid = true;
+}
+
 void GNSSProcess::inputlla(double ts, double lat, double lon, double alt) // 
 {
   Eigen::Vector3d lla;
@@ -357,9 +382,7 @@ void GNSSProcess::inputGNSSTimeDiff(const double t_diff) //
 bool GNSSProcess::loadBaseStationFile(const std::string &path)
 {
   std::string error;
-  use_double_differences =
-      base_station_data_.load(path, error, base_carrier_std_cycles);
-  if (!use_double_differences)
+  if (!base_station_data_.load(path, error, base_carrier_std_cycles))
   {
     ROS_ERROR_STREAM("Base-station GNSS file rejected: " << error);
     return false;
@@ -1247,7 +1270,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
   rtk_dd_added_this_epoch_ = false;
   // Missing or unsynchronized base data disable only this optional RTK path;
   // pseudorange, Doppler, motion, and rover-only carrier factors still run.
-  if (!use_double_differences || base_station_data_.empty()) return;
+  if ((!use_dd_pseudorange && !use_dd_carrier_phase) ||
+      base_station_data_.empty()) return;
   double matched_base_timestamp = 0.0;
   const auto *base_epoch = base_station_data_.epoch(
       timestamp, base_epoch_tolerance, &matched_base_timestamp);
@@ -1326,6 +1350,130 @@ void GNSSProcess::addDoubleDifferenceFactors(
   std::vector<std::string> invalid_phase_examples;
   std::vector<std::string> no_base_examples;
   std::vector<std::string> half_cycle_examples;
+  std::set<uint32_t> cycle_slip_satellites;
+
+  // Detect slips before creating any code/carrier DD candidate. Both tests use
+  // the rover-minus-base single difference, so a discontinuity at either
+  // receiver rejects the complete satellite for this epoch.
+  struct DualFrequencyMeasurement
+  {
+    bool primary_valid = false;
+    bool secondary_valid = false;
+    double primary_frequency = 0.0;
+    double secondary_frequency = 0.0;
+    double primary_phase = 0.0;
+    double secondary_phase = 0.0;
+    double primary_code = 0.0;
+    double secondary_code = 0.0;
+    const BaseCarrierObservation *primary_base = nullptr;
+    const BaseCarrierObservation *secondary_base = nullptr;
+  };
+  for (const ObsPtr &observation : observations)
+  {
+    if (!observation) continue;
+    DualFrequencyMeasurement dual;
+    bool lli_slip = false;
+    for (size_t frequency_index = 0;
+         frequency_index < observation->freqs.size(); ++frequency_index)
+    {
+      const double frequency = observation->freqs[frequency_index];
+      const double normalized_frequency =
+          normalizeRtkFrequency(observation->sat, frequency);
+      const RtkSignalBand band =
+          classifyRtkSignal(observation, frequency, use_l5, use_secondary);
+      if (band != RtkSignalBand::Primary &&
+          band != RtkSignalBand::Secondary)
+        continue;
+      if (frequency_index >= observation->cp.size() ||
+          observation->cp[frequency_index] == 0.0)
+        continue;
+      const BaseCarrierObservation *base = findMatchingBaseCarrier(
+          *base_epoch, observation->sat, normalized_frequency);
+      if (!base || !std::isfinite(base->carrier_cycles))
+        continue;
+      const uint8_t rover_lli = frequency_index < observation->LLI.size()
+          ? observation->LLI[frequency_index] : 0U;
+      lli_slip = lli_slip || rtkCycleSlip(rover_lli) ||
+                 rtkCycleSlip(base->loss_of_lock);
+      const bool primary = band == RtkSignalBand::Primary;
+      bool &valid = primary ? dual.primary_valid : dual.secondary_valid;
+      double &stored_frequency = primary ? dual.primary_frequency
+                                         : dual.secondary_frequency;
+      double &phase = primary ? dual.primary_phase : dual.secondary_phase;
+      double &code = primary ? dual.primary_code : dual.secondary_code;
+      const BaseCarrierObservation *&stored_base =
+          primary ? dual.primary_base : dual.secondary_base;
+      valid = true;
+      stored_frequency = normalized_frequency;
+      phase = observation->cp[frequency_index];
+      code = frequency_index < observation->psr.size() &&
+                     std::isfinite(observation->psr[frequency_index]) &&
+                     observation->psr[frequency_index] > 0.0
+          ? observation->psr[frequency_index]
+          : std::numeric_limits<double>::quiet_NaN();
+      stored_base = base;
+    }
+
+    if (lli_slip) cycle_slip_satellites.insert(observation->sat);
+    if (!dual.primary_valid || !dual.secondary_valid) continue;
+
+    const double rover_gf = rtkGeometryFreeMeters(
+        dual.primary_phase, dual.primary_frequency,
+        dual.secondary_phase, dual.secondary_frequency);
+    const double base_gf = rtkGeometryFreeMeters(
+        dual.primary_base->carrier_cycles, dual.primary_base->frequency_hz,
+        dual.secondary_base->carrier_cycles, dual.secondary_base->frequency_hz);
+    const double gf_sd = rover_gf - base_gf;
+    const bool mw_inputs_valid = std::isfinite(dual.primary_code) &&
+        std::isfinite(dual.secondary_code) &&
+        std::isfinite(dual.primary_base->pseudorange_m) &&
+        dual.primary_base->pseudorange_m > 0.0 &&
+        std::isfinite(dual.secondary_base->pseudorange_m) &&
+        dual.secondary_base->pseudorange_m > 0.0;
+    const double rover_mw = mw_inputs_valid ? rtkMelbourneWubbenaCycles(
+        dual.primary_phase, dual.primary_code, dual.primary_frequency,
+        dual.secondary_phase, dual.secondary_code, dual.secondary_frequency)
+        : std::numeric_limits<double>::quiet_NaN();
+    const double base_mw = mw_inputs_valid ? rtkMelbourneWubbenaCycles(
+        dual.primary_base->carrier_cycles, dual.primary_base->pseudorange_m,
+        dual.primary_base->frequency_hz,
+        dual.secondary_base->carrier_cycles,
+        dual.secondary_base->pseudorange_m,
+        dual.secondary_base->frequency_hz)
+        : std::numeric_limits<double>::quiet_NaN();
+    const double mw_sd = rover_mw - base_mw;
+
+    auto previous = cycle_slip_states_.find(observation->sat);
+    const bool continuous = previous != cycle_slip_states_.end() &&
+        rtkArcIsContinuous(previous->second.timestamp, timestamp,
+                           rtk_ambiguity_gap_tolerance);
+    bool gf_slip = false;
+    bool mw_slip = false;
+    double gf_jump = 0.0;
+    double mw_jump = 0.0;
+    if (continuous)
+    {
+      gf_jump = gf_sd - previous->second.geometry_free_sd_m;
+      mw_jump = mw_sd - previous->second.melbourne_wubbena_sd_cycles;
+      gf_slip = enable_geometry_free_slip && std::isfinite(gf_sd) &&
+          std::abs(gf_jump) > rtk_geometry_free_slip_threshold;
+      mw_slip = enable_melbourne_wubbena_slip && std::isfinite(mw_sd) &&
+          std::abs(mw_jump) > rtk_melbourne_wubbena_slip_threshold;
+    }
+    cycle_slip_states_[observation->sat] = {timestamp, gf_sd, mw_sd};
+    if (gf_slip || mw_slip)
+    {
+      cycle_slip_satellites.insert(observation->sat);
+      ROS_WARN_STREAM("[RTK-SLIP] rejected " << sat2str(observation->sat)
+                      << " before DD factors: gf_jump_m="
+                      << gf_jump
+                      << " mw_jump_cycles="
+                      << mw_jump
+                      << " gf=" << (gf_slip ? "slip" : "pass")
+                      << " mw=" << (mw_slip ? "slip" : "pass"));
+    }
+  }
+
   for (size_t index = 0; index < observations.size(); ++index)
   {
     const ObsPtr &observation = observations[index];
@@ -1337,6 +1485,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
       ++nlos_satellite_rejections;
       continue;
     }
+    if (observation && cycle_slip_satellites.count(observation->sat) > 0)
+      continue;
     SvPosCals(observations[index], ephemerides[index]);
     for (size_t frequency_index = 0;
          frequency_index < observation->freqs.size(); ++frequency_index)
@@ -1384,6 +1534,10 @@ void GNSSProcess::addDoubleDifferenceFactors(
             {index, base, sv_pos, satsys(observation->sat, nullptr),
              observation->psr[frequency_index], rover_sigma * rover_sigma});
       }
+      // Code DD operation does not require valid carrier phase. Keeping this
+      // gate after pseudorange collection makes the two YAML switches truly
+      // independent and avoids creating ambiguity arcs when carrier DD is off.
+      if (!use_dd_carrier_phase) continue;
       if (frequency_index >= observation->cp.size() ||
           frequency_index >= observation->cp_std.size() ||
           observation->cp[frequency_index] == 0.0)
@@ -1546,6 +1700,11 @@ void GNSSProcess::addDoubleDifferenceFactors(
       ++rtk_dd_pseudorange_factors;
     }
   }
+
+  // Pseudorange DD factors above are complete. Carrier-specific reference
+  // selection, ambiguity variables, and factor insertion must remain disabled
+  // when requested, even if code DD is active.
+  if (!use_dd_carrier_phase) return;
 
   using ReferenceGroup = std::pair<uint32_t, RtkSignalBand>;
   // A reference is chosen independently per constellation and band. Mixing
@@ -1911,13 +2070,14 @@ void GNSSProcess::addDoubleDifferenceFactors(
 
 bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
 {
-  if (!enable_integer_fixing || !use_double_differences || ambiguities_.empty())
+  if (!enable_integer_fixing || !use_dd_carrier_phase || ambiguities_.empty())
   {
     integer_solution_available = false;
     rtk_float_ambiguity_count = 0;
     rtk_fixed_ambiguity_count = 0;
     rtk_fix_status = !enable_integer_fixing ? "DISABLED" :
-                     !use_double_differences ? "DD_DISABLED" : "NO_AMBIGUITIES";
+                     !use_dd_carrier_phase ? "DD_CARRIER_DISABLED" :
+                     "NO_AMBIGUITIES";
     return false;
   }
 

@@ -304,9 +304,14 @@ void writeStateEstimate(double timestamp, const state_output &state,
     const Eigen::Quaterniond alignment_q = ecef_valid
         ? Eigen::Quaterniond(ecef_from_local)
         : Eigen::Quaterniond(nan, nan, nan, nan);
+    const Eigen::Quaterniond lidar_imu_q(state.offset_R_L_I);
     const size_t input_satellites = gnss ? gnss->latestInputSatelliteCount() : 0;
     const size_t valid_satellites = gnss ? gnss->latestValidSatelliteCount() : 0;
     const size_t rtk_satellites = gnss ? gnss->rtkSatelliteDirections().size() : 0;
+    const bool rtk_pvt_valid = gnss && gnss->latest_rtk_pvt_valid;
+    const Eigen::Vector3d rtk_pvt_ecef = rtk_pvt_valid
+        ? gnss->latest_rtk_pvt_ecef
+        : Eigen::Vector3d::Constant(nan);
 
     const auto write_vector = [&](const Eigen::Vector3d &value)
     {
@@ -331,6 +336,9 @@ void writeStateEstimate(double timestamp, const state_output &state,
     write_vector(ecef_anchor);
     fout_state << ',' << alignment_q.w() << ',' << alignment_q.x()
                << ',' << alignment_q.y() << ',' << alignment_q.z();
+    write_vector(state.offset_T_L_I);
+    fout_state << ',' << lidar_imu_q.w() << ',' << lidar_imu_q.x()
+               << ',' << lidar_imu_q.y() << ',' << lidar_imu_q.z();
     fout_state << ',' << input_satellites << ',' << valid_satellites
                << ',' << rtk_satellites
                << ',' << static_cast<int>(ecef_valid)
@@ -340,6 +348,11 @@ void writeStateEstimate(double timestamp, const state_output &state,
                << ',' << (gnss ? gnss->rtk_float_ambiguity_count : 0)
                << ',' << (gnss ? gnss->rtk_fixed_ambiguity_count : 0)
                << ',' << (gnss ? gnss->rtk_double_difference_factors : 0)
+               << ',' << static_cast<int>(rtk_pvt_valid)
+               << ',' << (rtk_pvt_valid ? gnss->latest_rtk_pvt_time : nan);
+    write_vector(rtk_pvt_ecef);
+    fout_state << ',' << (rtk_pvt_valid ? gnss->latest_rtk_pvt_carr_soln : 0)
+               << ',' << (rtk_pvt_valid ? gnss->latest_rtk_pvt_diff_soln : 0)
                << '\n';
 }
 
@@ -569,12 +582,24 @@ void SigHandle(int sig)
     sig_buffer.notify_all();
 }
 
+Eigen::Matrix<double, 24, 24> navigationSqrtInformation()
+{
+    // The GNSS factor graph consumes the original navigation-state ordering.
+    // Marginalize the appended LiDAR extrinsics by taking the navigation
+    // covariance block before converting it to square-root information.
+    const Eigen::Matrix<double, 24, 24> navigation_covariance =
+        kf_output.P_.block<24, 24>(0, 0);
+    return Eigen::LLT<Eigen::Matrix<double, 24, 24>>(
+        navigation_covariance.inverse()).matrixL().transpose();
+}
+
 void pointBodyLidarToIMU(PointType const * const pi, PointType * const po)
 {
     V3D p_body_lidar(pi->x, pi->y, pi->z);
     V3D p_body_imu;
     {
-        p_body_imu = Lidar_R_wrt_IMU * p_body_lidar + Lidar_T_wrt_IMU;
+        p_body_imu = kf_output.x_.offset_R_L_I * p_body_lidar +
+                     kf_output.x_.offset_T_L_I;
     }
     po->x = p_body_imu(0);
     po->y = p_body_imu(1);
@@ -792,6 +817,11 @@ int main(int argc, char** argv)
     {
         Lidar_T_wrt_IMU<<VEC_FROM_ARRAY(extrinT);
         Lidar_R_wrt_IMU<<MAT_FROM_ARRAY(extrinR);
+        kf_output.x_.offset_T_L_I = Lidar_T_wrt_IMU;
+        kf_output.x_.offset_R_L_I = Lidar_R_wrt_IMU;
+        ROS_INFO_STREAM("LiDAR-IMU online extrinsic calibration: "
+                        << (online_calibrate_lidar_extrinsics ? "enabled" : "disabled")
+                        << ", initial T=[" << Lidar_T_wrt_IMU.transpose() << "]");
     }
 
     p_imu->lidar_type = p_pre->lidar_type = lidar_type;
@@ -827,10 +857,10 @@ int main(int argc, char** argv)
         }
     }
     kf_output.init_dyn_share_modified_3h(get_f_output, df_dx_output, h_model_output, h_model_IMU_output, h_model_GNSS_output);
-    Eigen::Matrix<double, 24, 24> P_init_output; // = MD(24, 24)::Identity() * 0.01;
+    Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF> P_init_output;
     reset_cov_output(P_init_output);
     kf_output.change_P(P_init_output);
-    Eigen::Matrix<double, 24, 24> Q_output = process_noise_cov_output();
+    Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF> Q_output = process_noise_cov_output();
     open_file();
 
     /*** ROS subscribe initialization ***/
@@ -841,7 +871,7 @@ int main(int argc, char** argv)
 
     ros::Subscriber sub_ephem, sub_glo_ephem, sub_gnss_meas, sub_gnss_iono_params;
     ros::Subscriber sub_gnss_time_pluse_info, sub_local_trigger_info;
-    ros::Subscriber sub_rtk_pvt_info, sub_rtk_lla_info;
+    ros::Subscriber sub_rtk_pvt_info, sub_rtk_ecef_info, sub_rtk_lla_info;
     if (GNSS_ENABLE)
     {
         sub_ephem = nh.subscribe(gnss_ephem_topic, 10000, gnss_ephem_callback);
@@ -849,7 +879,9 @@ int main(int argc, char** argv)
         if (p_gnss->p_assign->obs_from_rinex)
         {
             sub_gnss_meas = nh.subscribe("/gnss_preprocessor_node/GNSSPsrCarRov1", 200, gnss_meas_callback_urbannav);
-            sub_rtk_pvt_info = nh.subscribe("/gnss_preprocessor_node/ECEFSolutionRTK", 500, rtklibOdomHandler); 
+            sub_rtk_ecef_info = nh.subscribe(
+                "/gnss_preprocessor_node/ECEFSolutionRTK", 500,
+                rtklibOdomHandler);
         }
         else
         {
@@ -858,11 +890,10 @@ int main(int argc, char** argv)
             sub_rtk_lla_info = nh.subscribe(rtk_lla_topic, 1000, rtk_lla_callback);
         }
 
-        if (p_gnss->p_assign->pvt_is_gt)
-        {
-            sub_rtk_pvt_info = nh.subscribe(rtk_pvt_topic, 1000, rtk_pvt_callback);
-        }
-        else
+        // Always record the receiver PVT stream. pvt_is_gt only controls
+        // whether it also supplies global-alignment observations.
+        sub_rtk_pvt_info = nh.subscribe(rtk_pvt_topic, 1000, rtk_pvt_callback);
+        if (!p_gnss->p_assign->pvt_is_gt)
         {
             std::vector<Eigen::Vector4d> gt_holder;
             if (gt_file_type == LIVOX)
@@ -955,6 +986,8 @@ int main(int argc, char** argv)
                 feats_undistort.reset(new PointCloudXYZI());
                 {
                     state_out = state_output();
+                    kf_output.x_.offset_T_L_I = Lidar_T_wrt_IMU;
+                    kf_output.x_.offset_R_L_I = Lidar_R_wrt_IMU;
                     kf_output.change_P(P_init_output);
                 }
                 is_first_gnss = true;
@@ -1121,7 +1154,8 @@ int main(int argc, char** argv)
                             feats_down_body->points[i].z);
                 pbody_list[i]=point_this;
                 {
-                    point_this = Lidar_R_wrt_IMU * point_this + Lidar_T_wrt_IMU;
+                    point_this = kf_output.x_.offset_R_L_I * point_this +
+                                 kf_output.x_.offset_T_L_I;
                     pimu_list[i] = point_this;
                 }
                 M3D point_crossmat;
@@ -1233,7 +1267,7 @@ int main(int argc, char** argv)
                                         time_predict_last_const = time2sec(gnss_cur[0]->time) - time_diff_gnss_local;
                                         time_update_last = time_predict_last_const;
                                         p_gnss->processGNSS(gnss_cur, kf_output.x_);
-                                        p_gnss->sqrt_lidar = Eigen::LLT<Eigen::Matrix<double, 24, 24>>(kf_output.P_.inverse()).matrixL().transpose();
+                                        p_gnss->sqrt_lidar = navigationSqrtInformation();
                                         // p_gnss->sqrt_lidar *= 0.002;
                                         update_gnss = p_gnss->Evaluate(kf_output.x_);
                                         if (!p_gnss->gnss_ready)
@@ -1409,7 +1443,7 @@ int main(int argc, char** argv)
                                 time_predict_last_const = time2sec(gnss_cur[0]->time) - time_diff_gnss_local;
                                 time_update_last = time_predict_last_const;
                                 p_gnss->processGNSS(gnss_cur, kf_output.x_);
-                                p_gnss->sqrt_lidar = Eigen::LLT<Eigen::Matrix<double, 24, 24>>(kf_output.P_.inverse()).matrixL().transpose();
+                                p_gnss->sqrt_lidar = navigationSqrtInformation();
                                 // p_gnss->sqrt_lidar *= 0.002;
                                 update_gnss = p_gnss->Evaluate(kf_output.x_);
                                 if (!p_gnss->gnss_ready)
@@ -1700,7 +1734,7 @@ int main(int argc, char** argv)
                                 p_gnss->processGNSS(gnss_cur, kf_output.x_);
                                 if (!nolidar)
                                 {
-                                    p_gnss->sqrt_lidar = Eigen::LLT<Eigen::Matrix<double, 24, 24>>(kf_output.P_.inverse()).matrixL().transpose();
+                                    p_gnss->sqrt_lidar = navigationSqrtInformation();
                                 }
                                 update_gnss = p_gnss->Evaluate(kf_output.x_); 
                                 if (!p_gnss->gnss_ready)
@@ -1807,7 +1841,7 @@ int main(int argc, char** argv)
                                         kf_output.x_.gravity = p_gnss->R_ecef_enu * kf_output.x_.gravity; // * R_enu_local_ 
                                         kf_output.x_.acc = kf_output.x_.rot.transpose() * (-kf_output.x_.gravity); // R_ecef_enu * state.vel_end;.conjugate().normalized()
                                         
-                                        kf_output.P_ = MD(24,24)::Identity() * INIT_COV;
+                                        kf_output.P_ = Eigen::Matrix<double, STATE_OUTPUT_DOF, STATE_OUTPUT_DOF>::Identity() * INIT_COV;
                                     }
                                 }
                             }
@@ -1887,7 +1921,7 @@ int main(int argc, char** argv)
                                      gnss_antenna_local, lidar_end_time);
             }
             writeStateEstimate(lidar_end_time, kf_output.x_,
-                               GNSS_ENABLE ? p_gnss.get() : nullptr,
+                               p_gnss.get(),
                                GNSS_ENABLE && update_gnss &&
                                std::abs((p_gnss->last_gnss_time -
                                          time_diff_gnss_local) -

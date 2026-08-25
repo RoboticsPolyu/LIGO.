@@ -36,12 +36,15 @@ mapping:
     extrinsic_R: [-0.999540,  0.025906, -0.015800,
                        -0.029882, -0.930881,  0.364098,
                        -0.005275,  0.364402,  0.931227] # extrinsics of LiDAR to IMU represented in IMU frame
+    online_calibrate_extrinsics: false
+    extrinsic_rotation_prior_deg: 1.0
+    extrinsic_translation_prior_m: 0.05
 
 gnss:
     # Full mapping mode. Keep this explicit so a previous GNSS/IMU-only
     # roslaunch cannot leave a stale private parameter in a reused ROS master.
     nolidar: false
-    gnss_enable: false
+    gnss_enable: true
     ephem_from_rinex: false            # true: read ephem from rinex. false: get ephem from rosbag
     ephem_file_name: " "
     obs_from_rinex: false              # true: read gnss obs (e.g., pseudo range, doppler, carrier-phase) from rinex. false: get obs from rosbag
@@ -52,9 +55,8 @@ gnss:
     psr_dopp_weight: 1 # 10
     cp_weight: 10 
     # Float RTK: base epochs must use the same GPST seconds as rover observations.
-    use_double_differences: true
-    use_dd_pseudorange: true       # add primary-band code DD factors after NLOS rejection
-    # use_dd_carrier: true                # add carrier DD factors and ambiguities
+    use_dd_pseudorange: true           # independently enable primary-band code DD factors
+    use_dd_carrier_phase: true         # independently enable carrier-phase DD factors and ambiguity fixing
     use_secondary: true                # GPS L2, Galileo E5b, BeiDou B2
     use_l5: true                       # add GPS L5/Galileo E5a/BeiDou B2a carrier DD factors
     # RINEX 3.02 file, ZIP archive, or directory. This directory contains two
@@ -91,10 +93,12 @@ gnss:
     enable_geometry_free_slip: false
     # The maximum absolute geometry-free residual to accept a carrier-phase factor.
     rtk_geometry_free_slip_threshold: 0.1
-    # GICI-style dual-frequency Melbourne-Wubbena detector. Unlike GF, this
-    # also detects equal-cycle slips occurring on both frequencies.
+    # Dual-frequency Melbourne-Wubbena detector complements GF with an
+    # independent code/carrier wide-lane combination.
     enable_melbourne_wubbena_slip: true
     rtk_melbourne_wubbena_slip_threshold: 2.0
+    max_satellites: 15
+    azimuth_sector_degrees: 18.0
 
     # Reject a complete DD target satellite from LAMBDA when any current
     # carrier factor exceeds this absolute normalized residual.
