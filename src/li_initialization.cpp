@@ -92,6 +92,20 @@ void rtk_pvt_callback(const GnssPVTSolnMsgConstPtr &groundt_pvt)
         ts, groundt_pvt->latitude, groundt_pvt->longitude,
         groundt_pvt->altitude, groundt_pvt->carr_soln,
         groundt_pvt->diff_soln);
+    // Log the measurement at callback time using its own GPST. This stream is
+    // independent of state logging, so callback latency cannot associate a
+    // PVT position with the wrong estimator row. Offline evaluation performs
+    // explicit interpolation by timestamp.
+    if (fout_rtk_pvt && p_gnss->latest_rtk_pvt_valid &&
+        p_gnss->latest_rtk_pvt_time == ts)
+    {
+        const Eigen::Vector3d &ecef = p_gnss->latest_rtk_pvt_ecef;
+        fout_rtk_pvt << ts << ',' << ecef.x() << ',' << ecef.y() << ','
+                     << ecef.z() << ',' << groundt_pvt->latitude << ','
+                     << groundt_pvt->longitude << ',' << groundt_pvt->altitude
+                     << ',' << groundt_pvt->carr_soln << ','
+                     << groundt_pvt->diff_soln << '\n';
+    }
     // When configured as the alignment source, feed the same sample into the
     // initialization buffer. Otherwise that buffer contains file-backed GT.
     if (p_gnss->p_assign->pvt_is_gt)

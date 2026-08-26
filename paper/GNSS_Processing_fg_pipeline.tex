@@ -49,8 +49,8 @@ rover observations + ephemerides + LiDAR/IMU state
               |                      |
          GNSSLIAlign()             Evaluate()
               |                      |
-     motion-gated PVT/SPP      initialize graph values
-     yaw-only local/ECEF align       |
+       coarse SPP + ENU        initialize graph values
+          initialization             |
               |                 AddFactor()
               |                      |
               |       +--------------+----------------+
@@ -77,7 +77,7 @@ rover observations + ephemerides + LiDAR/IMU state
 The processor consumes rover pseudorange, Doppler, carrier phase, uncertainty,
 and LLI observations; broadcast ephemerides and ionosphere parameters; the
 current LiDAR/IMU state and preintegration result; synchronized receiver PVT
-when configured for initialization/ground truth; and, optionally, a local
+when available for logging/ground truth; and, optionally, a local
 RINEX 3.x base observation file, ZIP archive, or directory.
 
 \begin{center}
@@ -107,27 +107,12 @@ satellites are rejected.  Valid GNSS data and simultaneous local pose and
 velocity are stored in a configurable window bounded by
 \code{GNSS_ALIGNMENT_WINDOW_MAX+1} epochs.
 
-\code{GNSSLIAlign()} requires a complete and temporally continuous window.
-When \code{use_motion_gated_global_alignment} is enabled, both the maximum
-horizontal span between trajectory points and the accumulated horizontal
-distance must exceed \code{alignment_min_displacement_m}; unlike an endpoint
-test, this accepts observable loop-back motion.  An intermediate-excitation
-window that fails either gate advances by one epoch, while a genuinely
-low-excitation window uses the coarse ENU-anchor fallback.  Disabling the flag
-selects that coarse fallback directly without waiting for motion.  For each
-retained epoch, the global point comes either from a nearest
-PVT sample (within 0.15~s when \code{alignment_use_pvt} is enabled) or from
-independent per-epoch coarse single-point localization.  The local and ECEF trajectories are then
-fit with a gravity-preserving yaw-only transform.  The fit must satisfy both
-the displacement and \code{alignment_max_rmse_m} gates.  Time discontinuity,
-missing PVT/SPP data, insufficient excitation, or excessive RMSE postpones
-initialization rather than seeding an invalid graph.
-
-Yaw-only initialization is intentional for predominantly planar urban motion:
-the horizontal trajectory strongly observes heading, whereas freely fitting
-roll and pitch can turn GNSS height/multipath error into a tilted LiDAR map.
-Roll and pitch come from the IMU/gravity initialization, but $P_0$ remains a
-three-degree-of-freedom graph variable with separate roll/pitch and yaw prior
+\code{GNSSLIAlign()} requires a complete and temporally continuous window. It
+uses batch coarse SPP to initialize the ECEF anchor and the conventional ENU
+rotation at that anchor. The mean local antenna position is removed so the
+local origin convention remains consistent. Failure to obtain a coarse
+position or receiver clock bias advances the window by one epoch. $P_0$ remains
+a three-degree-of-freedom graph variable with separate roll/pitch and yaw prior
 sigmas.  Thus small corrections are possible without an unconstrained 3D
 trajectory fit.
 
@@ -316,10 +301,6 @@ Parameter & Default & Effect \\
 \code{rtk_debug} & true & Structured DD/float/LAMBDA logging \\
 \code{rtk_debug_epoch_interval} & 10 & Repeated diagnostic period in epochs \\
 \code{window_size} & 2 & Initialization epochs, maximum 200 \\
-\code{use_motion_gated_global_alignment} & true & Enable motion gates and trajectory-yaw fit \\
-\code{alignment_min_displacement_m} & 20 m & Horizontal observability gate \\
-\code{alignment_max_rmse_m} & 10 m & Trajectory-fit rejection gate \\
-\code{alignment_use_pvt} & false & Use synchronized PVT instead of SPP for fitting \\
 \code{alignment_roll_pitch_prior_deg} & 1 deg & $P_0$ roll/pitch prior sigma \\
 \code{alignment_yaw_prior_deg} & 5 deg & $P_0$ yaw prior sigma \\
 \code{alignment_anchor_prior_m} & 5 m & $E_0$ prior sigma \\
@@ -363,22 +344,16 @@ not a direct integer in cycles.  GLONASS remains L1-only in this mapping.
 \section{Verification status}
 
 The \code{ligo_mapping} executable builds and links successfully after NMEA
-removal.  The current RTK core suite contains 25 passing tests across nine
-suites.  It covers carrier and pseudorange DD residuals/Jacobians, yaw-only
-global alignment and rejection gates, multi-frequency signal selection,
+removal. The RTK core suite covers carrier and pseudorange DD
+residuals/Jacobians, multi-frequency signal selection,
 GLONASS channel handling, LLI masking and arc continuity, propagated DD noise,
 hierarchical ambiguity constraints, LAMBDA search/translation invariance, and
 satellite line-of-sight visualization.  Base-reader tests separately exercise
 RINEX ingestion and epoch handling.
 
-The Avia replay used
-\code{/media/psf/Downloads/2025-03-17-15-11-46.bag}.  With a 201-epoch window,
-PVT-assisted initialization was accepted after 20.017~m of motion at
-$-79.495^\circ$ yaw and 0.511~m fit RMSE.  Tight urban alignment priors reduced
-the measured $E_0$ drift over the following 16.4~s from 45.20~m to 0.089~m.
-Carrier DD factors were synchronized with the HKSC base data and blocked
-satellites were excluded before DD selection.  In the tested Avia
-configuration \code{use_dd_pseudorange} remains false, so the implemented code
-DD path is available but was not active in that replay.
+The Avia initialization now uses batch coarse SPP and the conventional ENU
+rotation without a motion gate or trajectory-yaw fit. Carrier DD factors remain
+synchronized with the HKSC base data, and blocked satellites are excluded
+before DD selection when obstruction detection is enabled.
 
 \end{document}

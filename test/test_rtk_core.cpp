@@ -2,7 +2,6 @@
 #include "RtkSignalUtils.h"
 #include "gnss_factor/gnss_double_diff_carrier_factor.hpp"
 #include "gnss_factor/gnss_hierarchical_ambiguity_factor.hpp"
-#include "utils/global_alignment.h"
 
 #include <gtest/gtest.h>
 #include <gtsam/inference/Symbol.h>
@@ -172,77 +171,6 @@ TEST(DoubleDiffPseudorangeFactor, LocalFactorHasCorrectP0Jacobian)
   };
   expectMatrixNear(H2, rotationJacobian(data.rotation, evaluate_rotation),
                    2.0e-5);
-}
-
-TEST(GlobalAlignment, RecoversYawWithoutTiltingLocalMap)
-{
-  const Eigen::Vector3d anchor(-2410321.0, 5386780.0, 2411319.0);
-  const double expected_yaw = -2.24;
-  const Eigen::Matrix3d expected_rotation =
-      gnss_comm::ecef2rotation(anchor) *
-      Eigen::AngleAxisd(expected_yaw, Eigen::Vector3d::UnitZ()).matrix();
-  const std::vector<Eigen::Vector3d> local = {
-      {0.0, 0.0, 0.0}, {8.0, 1.0, 0.2}, {18.0, 4.0, -0.1},
-      {31.0, 11.0, 0.3}, {45.0, 20.0, 0.1}};
-  std::vector<Eigen::Vector3d> ecef;
-  for (const Eigen::Vector3d &point : local)
-    ecef.push_back(anchor + expected_rotation * point);
-
-  ligo::GlobalAlignmentResult result;
-  ASSERT_TRUE(ligo::estimateYawOnlyGlobalAlignment(
-      local, ecef, 20.0, 0.01, result));
-  EXPECT_NEAR(result.yaw_rad, expected_yaw, 1.0e-5);
-  EXPECT_NEAR(result.rmse_m, 0.0, 1.0e-3);
-  EXPECT_LT(gtsam::Rot3::Logmap(
-                gtsam::Rot3(result.ecef_from_local.transpose() *
-                            expected_rotation)).norm(),
-            1.0e-5);
-  EXPECT_LT((result.anchor_ecef - anchor).norm(), 1.0e-3);
-}
-
-TEST(GlobalAlignment, RejectsUnobservableMotionAndBadFits)
-{
-  const Eigen::Vector3d anchor(-2410321.0, 5386780.0, 2411319.0);
-  const Eigen::Matrix3d rotation = gnss_comm::ecef2rotation(anchor);
-  const std::vector<Eigen::Vector3d> stationary = {
-      {0.0, 0.0, 0.0}, {0.1, 0.0, 0.0}, {0.2, 0.0, 0.0}};
-  std::vector<Eigen::Vector3d> stationary_ecef;
-  for (const auto &point : stationary)
-    stationary_ecef.push_back(anchor + rotation * point);
-  ligo::GlobalAlignmentResult result;
-  EXPECT_FALSE(ligo::estimateYawOnlyGlobalAlignment(
-      stationary, stationary_ecef, 20.0, 1.0, result));
-
-  const std::vector<Eigen::Vector3d> moving = {
-      {0.0, 0.0, 0.0}, {10.0, 1.0, 0.0}, {25.0, 3.0, 0.0}};
-  std::vector<Eigen::Vector3d> corrupted_ecef;
-  for (const auto &point : moving)
-    corrupted_ecef.push_back(anchor + rotation * point);
-  corrupted_ecef[1] += Eigen::Vector3d(50.0, -40.0, 20.0);
-  EXPECT_FALSE(ligo::estimateYawOnlyGlobalAlignment(
-      moving, corrupted_ecef, 20.0, 2.0, result));
-}
-
-TEST(GlobalAlignment, AcceptsLoopBackTrajectoryWithObservableSpan)
-{
-  const Eigen::Vector3d anchor(-2410321.0, 5386780.0, 2411319.0);
-  const double yaw = 0.7;
-  const Eigen::Matrix3d rotation =
-      gnss_comm::ecef2rotation(anchor) *
-      Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).matrix();
-  // The last point returns to the first, but the trajectory has a 40 m span.
-  const std::vector<Eigen::Vector3d> local = {
-      {0.0, 0.0, 0.0}, {40.0, 0.0, 0.0}, {40.0, 30.0, 0.0},
-      {0.0, 30.0, 0.0}, {0.0, 0.0, 0.0}};
-  std::vector<Eigen::Vector3d> ecef;
-  for (const auto &point : local) ecef.push_back(anchor + rotation * point);
-
-  ligo::GlobalAlignmentResult result;
-  ASSERT_TRUE(ligo::estimateYawOnlyGlobalAlignment(
-      local, ecef, 20.0, 0.01, result));
-  EXPECT_NEAR(result.displacement_m, 50.0, 1.0e-9);
-  EXPECT_NEAR(result.traveled_distance_m, 140.0, 1.0e-9);
-  EXPECT_NEAR(result.yaw_rad, yaw, 1.0e-5);
 }
 
 TEST(DoubleDiffCarrierFactor, EcefFactorHasCorrectResidualAndJacobians)

@@ -101,9 +101,6 @@ gnss:
     max_satellites: 15
     azimuth_sector_degrees: 18.0
 
-    # Reject a complete DD target satellite from LAMBDA when any current
-    # carrier factor exceeds this absolute normalized residual.
-    lambda_max_normalized_residual: 100.0
     fixed_ambiguity_sigma_cycles: 0.001
     # Structured [RTK-DD], [RTK-FLOAT], and [RTK-LAMBDA] runtime diagnostics.
     rtk_debug: true
@@ -144,11 +141,6 @@ gnss:
     outlier_thres: 1 # 1                # parameter for robust function of GNSS factors
     outlier_thres_init: 10 # 10         # parameter for robust fucntion of initial GNSS factors
     window_size: 10 # <= 10             # window size of GNSS observations used for intialization
-    # Delay global alignment until the urban trajectory provides observable yaw.
-    use_motion_gated_global_alignment: false
-    alignment_min_displacement_m: 20.0
-    # Reject SPP/local trajectory fits contaminated by severe multipath.
-    alignment_max_rmse_m: 10.0
     # P(0) is initialized as ENU-to-ECEF times yaw. Gravity makes map tilt
     # known much more accurately than heading, so constrain roll/pitch tightly.
     alignment_roll_pitch_prior_deg: 1.0

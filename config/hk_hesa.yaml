@@ -55,7 +55,7 @@ gnss:
     psr_dopp_weight: 1 # 10
     cp_weight: 10 
     # Float RTK: base epochs must use the same GPST seconds as rover observations.
-    use_dd_pseudorange: true           # independently enable primary-band code DD factors
+    use_dd_pseudorange: false          # carrier-only DD; code DD remains disabled
     use_dd_carrier_phase: true         # independently enable carrier-phase DD factors and ambiguity fixing
     use_secondary: true                # GPS L2, Galileo E5b, BeiDou B2
     use_l5: true                       # add GPS L5/Galileo E5a/BeiDou B2a carrier DD factors
@@ -71,8 +71,19 @@ gnss:
     # DD noise is computed from all four carrier-phase uncertainties; this
     # value is only a residual atmosphere/multipath modelling floor [m].
     double_difference_sigma_floor: 0.01 # 0.003
-    double_difference_pseudorange_sigma: 2.0 # primary-band code DD sigma [m]
     ambiguity_prior_sigma: 100.0
+    # Carrier-only quality-control framework. PVT is logged separately and is
+    # used only for timestamp-interpolated evaluation, never as a graph factor.
+    rtk_enable_prefit_gate: true
+    rtk_prefit_gate_sigma: 5.0          # temporal DD-ambiguity innovation gate
+    rtk_prefit_process_sigma_m: 0.25    # atmosphere/model change per base epoch
+    rtk_enable_delayed_ambiguity_admission: true
+    rtk_ambiguity_admission_epochs: 3   # consistent epochs before graph admission
+    rtk_enable_satellite_health: true
+    rtk_health_min_score: 0.20
+    rtk_health_recovery_rate: 0.10
+    rtk_health_failure_decay: 0.50
+    rtk_health_max_sigma_scale: 5.0     # covariance inflation at low health
     # LAMBDA partial ambiguity resolution and fix-and-hold constraints.
     enable_integer_fixing: false
     # This dataset normally has three stable integer-compatible DD arcs after
@@ -84,10 +95,6 @@ gnss:
     lambda_ratio_threshold: 3.0
     # The maximum normalized standard deviation of the fixed integer solution.
     lambda_max_std_cycles: 0.3
-    # The minimum fraction of ambiguities that must be fixed to accept a solution.
-    lambda_min_fix_fraction: 0.7
-    # The maximum fraction of ambiguities that can be fixed to accept a solution.
-    lambda_postfix_cost_tolerance: 0.1
 
     # Optional dual-frequency geometry-free cycle-slip detector.
     enable_geometry_free_slip: false
@@ -95,14 +102,11 @@ gnss:
     rtk_geometry_free_slip_threshold: 0.1
     # Dual-frequency Melbourne-Wubbena detector complements GF with an
     # independent code/carrier wide-lane combination.
-    enable_melbourne_wubbena_slip: true
+    enable_melbourne_wubbena_slip: false
     rtk_melbourne_wubbena_slip_threshold: 2.0
     max_satellites: 15
     azimuth_sector_degrees: 18.0
 
-    # Reject a complete DD target satellite from LAMBDA when any current
-    # carrier factor exceeds this absolute normalized residual.
-    lambda_max_normalized_residual: 100.0
     fixed_ambiguity_sigma_cycles: 0.001
     # Structured [RTK-DD], [RTK-FLOAT], and [RTK-LAMBDA] runtime diagnostics.
     rtk_debug: true
@@ -114,30 +118,13 @@ gnss:
     # Enable LiDAR-map obstruction classification for the displayed satellite
     # lines of sight. A blocked ray is drawn thick red and labelled BLOCKED.
     rtk_satellite_obstruction_detection: false
-
     # Maximum distance [m] searched along the true LOS for building points.
-    # This is independent of rtk_satellite_display_radius: changing it alters
-    # obstruction classification without moving satellite markers in RViz.
-    # It must be greater than rtk_satellite_obstruction_min_range.
     rtk_satellite_obstruction_range: 50.0
-
     # Cylinder radius R [m] around the receiver-to-satellite display ray.
-    # Only map points whose perpendicular distance to the ray is <= R are
-    # considered. Increase this to tolerate map/pose error and detect nearby
-    # facade returns; decrease it to reduce false positives from adjacent
-    # objects. This does not change the displayed satellite distance.
     rtk_satellite_obstruction_radius: 0.5
-
     # Minimum local point density [points/m^3] required to mark a ray blocked.
-    # Density is evaluated independently in each axial bin, not over the whole
-    # ray. Lower values detect sparse walls earlier but are more sensitive to
-    # noise; higher values require a denser, better-observed building surface.
     rtk_satellite_obstruction_density: 8.0
-
-    # Axial length [m] of each density bin along the LOS cylinder. A ray is
-    # blocked if any one bin reaches the density threshold. Shorter bins give
-    # better localization but react more strongly to isolated clusters;
-    # longer bins smooth noise but can dilute a thin facade intersection.
+    # Axial length [m] of each density bin along the LOS cylinder.
     rtk_satellite_obstruction_bin_length: 1.0
 
     # Distance [m] from the GNSS antenna at which obstruction testing begins.
@@ -163,11 +150,6 @@ gnss:
     outlier_thres: 1 # 1                # parameter for robust function of GNSS factors
     outlier_thres_init: 10 # 10         # parameter for robust fucntion of initial GNSS factors
     window_size: 10 # <= 10             # window size of GNSS observations used for intialization
-    # Delay global alignment until the urban trajectory provides observable yaw.
-    use_motion_gated_global_alignment: false
-    alignment_min_displacement_m: 20.0
-    # Reject SPP/local trajectory fits contaminated by severe multipath.
-    alignment_max_rmse_m: 10.0
     # P(0) is initialized as ENU-to-ECEF times yaw. Gravity makes map tilt
     # known much more accurately than heading, so constrain roll/pitch tightly.
     alignment_roll_pitch_prior_deg: 1.0

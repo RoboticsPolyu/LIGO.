@@ -52,12 +52,13 @@ gnss:
     psr_dopp_weight: 1 # 10
     cp_weight: 10 
     # Float RTK: base epochs must use the same GPST seconds as rover observations.
-    use_dd_pseudorange: true           # independently enable primary-band code DD factors
+    use_dd_pseudorange: false           # independently enable primary-band code DD factors
     use_dd_carrier_phase: true         # independently enable carrier-phase DD factors and ambiguity fixing
     use_secondary: true                # GPS L2, Galileo E5b, BeiDou B2
     use_l5: true                       # add GPS L5/Galileo E5a/BeiDou B2a carrier DD factors
     # HKSC RINEX for 2025-03-17, covering this bag's GPST near 112325 s.
-    base_station_file: "2026-Aug-02_200510"
+    # base_station_file: "2026-Aug-02_200510" # 2025-03-17-15-11-46.bag
+    base_station_file: "2025-03-21-08" # 2025-03-21-16-36-43.bag
     base_epoch_tolerance: 0.05
     # Base RINEX is 1 Hz; keep this independent of 10 Hz rover GNSS period.
     rtk_ambiguity_gap_tolerance: 5
@@ -67,8 +68,21 @@ gnss:
     # value is only a residual atmosphere/multipath modelling floor [m].
     double_difference_sigma_floor: 0.01 # 0.003
     ambiguity_prior_sigma: 100.0
+    # Carrier-only robustness framework. PVT is logged only for evaluation.
+    rtk_enable_prefit_gate: true
+    rtk_prefit_gate_sigma: 5.0          # temporal DD-ambiguity innovation gate
+    rtk_prefit_process_sigma_m: 0.25    # atmosphere/model change per base epoch
+    rtk_enable_delayed_ambiguity_admission: true
+    rtk_ambiguity_admission_epochs: 3   # consistent epochs before graph admission
+    rtk_enable_satellite_health: true
+    rtk_health_min_score: 0.20
+    rtk_health_recovery_rate: 0.10
+    rtk_health_failure_decay: 0.50
+    rtk_health_max_sigma_scale: 5.0     # covariance inflation at low health
     # LAMBDA partial ambiguity resolution and fix-and-hold constraints.
-    enable_integer_fixing: false
+    # Keep float by default: guarded fixing reduced peak horizontal error in
+    # this bag but worsened horizontal RMSE. Enable only for LAMBDA ablation.
+    enable_integer_fixing: true
     # This dataset normally has three stable integer-compatible DD arcs after
     # elevation filtering; covariance and ratio gates still protect the fix.
     lambda_min_ambiguities: 3
@@ -76,6 +90,18 @@ gnss:
     lambda_ratio_threshold: 3.0
     lambda_max_std_cycles: 0.3
     fixed_ambiguity_sigma_cycles: 0.001
+
+    # Optional dual-frequency geometry-free cycle-slip detector.
+    enable_geometry_free_slip: false
+    # The maximum absolute geometry-free residual to accept a carrier-phase factor.
+    rtk_geometry_free_slip_threshold: 0.1
+    # Dual-frequency Melbourne-Wubbena detector complements GF with an
+    # independent code/carrier wide-lane combination.
+    enable_melbourne_wubbena_slip: false
+    rtk_melbourne_wubbena_slip_threshold: 2.0
+    max_satellites: 15
+    azimuth_sector_degrees: 18.0
+
     # Structured [RTK-DD], [RTK-FLOAT], and [RTK-LAMBDA] runtime diagnostics.
     rtk_debug: true
     rtk_debug_epoch_interval: 10
@@ -116,23 +142,18 @@ gnss:
     gnss_sample_period: 0.1             # = 1 / frequency of GNSS obs
     outlier_thres: 1 # 1                # parameter for robust function of GNSS factors
     outlier_thres_init: 10 # 10         # parameter for robust fucntion of initial GNSS factors
-    # 201 epochs at 10 Hz provide about 20 seconds of motion for robust yaw.
+    # Number of GNSS epochs used by batch coarse SPP initialization.
     window_size: 200
-    # true: require observable motion and estimate the global yaw from the
-    # local/PVT trajectories; false: initialize directly from a coarse ENU anchor.
-    use_motion_gated_global_alignment: true
-    alignment_min_displacement_m: 20.0
-    alignment_max_rmse_m: 10.0
-    # PVT-backed initialization is substantially more reliable than the
-    # subsequent urban raw-GNSS residuals; keep the global frame observable
-    # without allowing multipath/DD outliers to drag E(0) and P(0).
-    alignment_roll_pitch_prior_deg: 0.1
-    alignment_yaw_prior_deg: 0.5
-    alignment_anchor_prior_m: 0.2
-    # This bag provides synchronized receiver_pvt ground truth at ~10 Hz.
-    # Use it only for the initial local/global transform; raw GNSS factors
-    # remain active after initialization.
-    alignment_use_pvt: true
+    # Keep the coarse ENU alignment from being dragged by later urban GNSS/DD
+    # outliers while retaining graph observability.
+    # alignment_roll_pitch_prior_deg: 0.1
+    # alignment_yaw_prior_deg: 0.5
+    # alignment_anchor_prior_m: 0.2
+
+    alignment_anchor_prior_m: 5.0
+    alignment_roll_pitch_prior_deg: 3.0
+    alignment_yaw_prior_deg: 15.0
+
     prior_noise: 1000 # 100             # factor cov for initial factors
     marg_noise: 0.1                     # factor cov for marginalized factors
     odo_noise: 0.1 # 0.1 10                # factor cov for LiDAR-Inertial factors

@@ -47,8 +47,7 @@
 
 using namespace gnss_comm;
 
-// Maximum buffered initialization window. Urban 10 Hz GNSS needs roughly
-// 15--20 seconds of motion before global yaw is observable.
+// Maximum number of buffered GNSS epochs used by coarse initialization.
 constexpr int GNSS_ALIGNMENT_WINDOW_MAX = 200;
 
 /**
@@ -201,13 +200,9 @@ class GNSSProcess
   Eigen::Vector3d anc_local = Eigen::Vector3d::Zero();
   Eigen::Matrix3d R_ecef_enu;
   double yaw_enu_local = 0.0;
-  double alignment_min_displacement_m = 20.0;
-  double alignment_max_rmse_m = 10.0;
   double alignment_roll_pitch_prior_deg = 1.0;
   double alignment_yaw_prior_deg = 5.0;
   double alignment_anchor_prior_m = 5.0;
-  bool use_motion_gated_global_alignment = true;
-  bool alignment_use_pvt = false;
   
   /// Commit pending factors, enforce the fixed-lag window, and calculate an estimate.
   void runISAM2opt(void);
@@ -239,6 +234,18 @@ class GNSSProcess
   double double_difference_sigma_floor = 0.003;
   double double_difference_pseudorange_sigma = 2.0;
   double ambiguity_prior_sigma = 100.0;
+  // Optional carrier-DD robustness stages. Each switch supports controlled
+  // ablation against the unchanged carrier-only baseline.
+  bool rtk_enable_prefit_gate = true;
+  double rtk_prefit_gate_sigma = 5.0;
+  double rtk_prefit_process_sigma_m = 0.25;
+  bool rtk_enable_delayed_ambiguity_admission = true;
+  int rtk_ambiguity_admission_epochs = 3;
+  bool rtk_enable_satellite_health = true;
+  double rtk_health_min_score = 0.20;
+  double rtk_health_recovery_rate = 0.10;
+  double rtk_health_failure_decay = 0.50;
+  double rtk_health_max_sigma_scale = 5.0;
   // Conservative LAMBDA validation and fix-and-hold thresholds.
   bool enable_integer_fixing = true;
   int lambda_min_ambiguities = 4;
@@ -253,6 +260,12 @@ class GNSSProcess
   size_t rtk_zero_factor_epochs = 0;
   size_t rtk_double_difference_factors = 0;
   size_t rtk_dd_pseudorange_factors = 0;
+  size_t rtk_carrier_candidates_epoch = 0;
+  size_t rtk_carrier_accepted_epoch = 0;
+  size_t rtk_carrier_prefit_rejected_epoch = 0;
+  size_t rtk_carrier_health_rejected_epoch = 0;
+  size_t rtk_carrier_delayed_epoch = 0;
+  double rtk_mean_satellite_health_epoch = 1.0;
   size_t rtk_secondary_factors = 0;
   size_t rtk_l5_factors = 0;
   // Runtime observability for distinguishing synchronized, float, and fixed RTK.
@@ -338,6 +351,20 @@ class GNSSProcess
       double melbourne_wubbena_sd_cycles = 0.0;
     };
     std::map<uint32_t, CycleSlipState> cycle_slip_states_;
+    struct ProvisionalAmbiguityArc
+    {
+      double last_timestamp = 0.0;
+      int consecutive_epochs = 0;
+      double mean_ambiguity_m = 0.0;
+      double squared_deviation_sum = 0.0;
+    };
+    struct SatelliteHealthState
+    {
+      double score = 1.0;
+      double last_timestamp = 0.0;
+    };
+    std::map<AmbiguityId, ProvisionalAmbiguityArc> provisional_ambiguities_;
+    std::map<uint32_t, SatelliteHealthState> satellite_health_;
     // Raw ambiguity-key pairs whose integer wide-lane difference is held.
     std::set<std::pair<gtsam::Key, gtsam::Key>> fixed_wide_lanes_;
     // Keep one reference satellite per constellation/band until it disappears.

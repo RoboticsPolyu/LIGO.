@@ -120,7 +120,7 @@ std::vector<double> time_frame;
 
 MeasureGroup Measures;
 
-ofstream fout_out, fout_rtk, fout_global, fout_ppp, fout_state;
+ofstream fout_out, fout_rtk, fout_global, fout_ppp, fout_state, fout_rtk_pvt;
 
 void readParameters(ros::NodeHandle &nh)
 {
@@ -240,6 +240,26 @@ void readParameters(ros::NodeHandle &nh)
         nh.param<double>("gnss/double_difference_pseudorange_sigma",
                          p_gnss->double_difference_pseudorange_sigma, 2.0);
         nh.param<double>("gnss/ambiguity_prior_sigma", p_gnss->ambiguity_prior_sigma, 100.0);
+        nh.param<bool>("gnss/rtk_enable_prefit_gate",
+                       p_gnss->rtk_enable_prefit_gate, true);
+        nh.param<double>("gnss/rtk_prefit_gate_sigma",
+                         p_gnss->rtk_prefit_gate_sigma, 5.0);
+        nh.param<double>("gnss/rtk_prefit_process_sigma_m",
+                         p_gnss->rtk_prefit_process_sigma_m, 0.25);
+        nh.param<bool>("gnss/rtk_enable_delayed_ambiguity_admission",
+                       p_gnss->rtk_enable_delayed_ambiguity_admission, true);
+        nh.param<int>("gnss/rtk_ambiguity_admission_epochs",
+                      p_gnss->rtk_ambiguity_admission_epochs, 3);
+        nh.param<bool>("gnss/rtk_enable_satellite_health",
+                       p_gnss->rtk_enable_satellite_health, true);
+        nh.param<double>("gnss/rtk_health_min_score",
+                         p_gnss->rtk_health_min_score, 0.20);
+        nh.param<double>("gnss/rtk_health_recovery_rate",
+                         p_gnss->rtk_health_recovery_rate, 0.10);
+        nh.param<double>("gnss/rtk_health_failure_decay",
+                         p_gnss->rtk_health_failure_decay, 0.50);
+        nh.param<double>("gnss/rtk_health_max_sigma_scale",
+                         p_gnss->rtk_health_max_sigma_scale, 5.0);
         nh.param<bool>("gnss/enable_integer_fixing", p_gnss->enable_integer_fixing, true);
         nh.param<int>("gnss/lambda_min_ambiguities", p_gnss->lambda_min_ambiguities, 4);
         nh.param<int>("gnss/lambda_min_lock_epochs", p_gnss->lambda_min_lock_epochs, 10);
@@ -333,20 +353,12 @@ void readParameters(ros::NodeHandle &nh)
             p_gnss->wind_size = std::max(
                 2, std::min(p_gnss->wind_size, GNSS_ALIGNMENT_WINDOW_MAX));
         }
-        nh.param<double>("gnss/alignment_min_displacement_m",
-                         p_gnss->alignment_min_displacement_m, 20.0);
-        nh.param<double>("gnss/alignment_max_rmse_m",
-                         p_gnss->alignment_max_rmse_m, 10.0);
         nh.param<double>("gnss/alignment_roll_pitch_prior_deg",
                          p_gnss->alignment_roll_pitch_prior_deg, 1.0);
         nh.param<double>("gnss/alignment_yaw_prior_deg",
                          p_gnss->alignment_yaw_prior_deg, 5.0);
         nh.param<double>("gnss/alignment_anchor_prior_m",
                          p_gnss->alignment_anchor_prior_m, 5.0);
-        nh.param<bool>("gnss/use_motion_gated_global_alignment",
-                       p_gnss->use_motion_gated_global_alignment, true);
-        nh.param<bool>("gnss/alignment_use_pvt",
-                       p_gnss->alignment_use_pvt, false);
         p_gnss->p_assign->initNoises();
     }
     else
@@ -381,6 +393,15 @@ void open_file()
     std::string timeStr = getCurrentTimeString();
     fout_out.open(DEBUG_FILE_DIR("mat_out_" + timeStr + ".txt"), ios::out);
     fout_state.open(DEBUG_FILE_DIR("state_estimate_" + timeStr + ".csv"), ios::out);
+    fout_rtk_pvt.open(DEBUG_FILE_DIR("rtk_pvt_" + timeStr + ".csv"), ios::out);
+    if (fout_rtk_pvt)
+    {
+        fout_rtk_pvt << "timestamp_gpst_s,ecef_x_m,ecef_y_m,ecef_z_m,"
+                        "latitude_deg,longitude_deg,altitude_m,"
+                        "carr_soln,diff_soln\n";
+        fout_rtk_pvt.setf(ios::fixed, ios::floatfield);
+        fout_rtk_pvt.precision(9);
+    }
     if (fout_state)
     {
         fout_state << "timestamp_lidar_s,timestamp_gnss_gpst_s,ecef_valid,"
@@ -403,9 +424,10 @@ void open_file()
             "input_satellites,valid_satellites,rtk_candidate_satellites,"
             "gnss_initialized,gnss_updated,rtk_fix_status,lambda_ratio,"
             "float_ambiguities,fixed_ambiguities,dd_factors_total,"
-            "rtk_pvt_valid,rtk_pvt_timestamp_gpst_s,"
-            "rtk_pvt_ecef_x_m,rtk_pvt_ecef_y_m,rtk_pvt_ecef_z_m,"
-            "rtk_pvt_carr_soln,rtk_pvt_diff_soln\n";
+            "dd_carrier_candidates_epoch,dd_carrier_accepted_epoch,"
+            "dd_carrier_prefit_rejected_epoch,dd_carrier_health_rejected_epoch,"
+            "dd_carrier_delayed_epoch,dd_mean_satellite_health_epoch,"
+            "state_log_version\n";
         fout_state.setf(ios::fixed, ios::floatfield);
         fout_state.precision(9);
     }

@@ -13,6 +13,29 @@ import numpy as np
 
 SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_INPUT = SCRIPT_ROOT / "Log" / "state_estimate.csv"
+LIDAR_TO_GPST_OFFSET_SECONDS = 18.0
+
+
+def configure_plot_style() -> None:
+    """Apply a restrained, publication-friendly style without altering data."""
+    plt.rcParams.update({
+        "figure.facecolor": "white",
+        "axes.facecolor": "#FAFAFA",
+        "axes.edgecolor": "#333333",
+        "axes.linewidth": 0.8,
+        "axes.titleweight": "semibold",
+        "axes.labelsize": 10.5,
+        "axes.titlesize": 11.5,
+        "font.size": 10,
+        "legend.fontsize": 9,
+        "legend.framealpha": 0.92,
+        "grid.color": "#B8B8B8",
+        "grid.alpha": 0.28,
+        "grid.linewidth": 0.7,
+        "lines.antialiased": True,
+        "savefig.facecolor": "white",
+        "savefig.bbox": "tight",
+    })
 
 
 def parse_args() -> argparse.Namespace:
@@ -45,6 +68,19 @@ def parse_args() -> argparse.Namespace:
         "--ground-truth",
         type=Path,
         help="Inertial Explorer ground-truth report to overlay on ECEF trajectories",
+    )
+    parser.add_argument(
+        "--rtk-pvt",
+        type=Path,
+        help=("independent rtk_pvt_*.csv file; by default the matching file "
+              "beside state_estimate_*.csv is detected automatically"),
+    )
+    parser.add_argument(
+        "--pvt-max-interpolation-gap",
+        type=float,
+        default=0.25,
+        help=("maximum estimator bracket duration accepted for PVT time "
+              "interpolation [s] (default: 0.25)"),
     )
     parser.add_argument(
         "--no-show",
@@ -121,6 +157,66 @@ def load_state_csv(path: Path) -> np.ndarray:
     return np.genfromtxt(
         snapshot, delimiter=",", names=True, dtype=None, encoding=None
     )
+
+
+def load_rtk_pvt_csv(path: Path) -> Tuple[np.ndarray, np.ndarray]:
+    """Load, sort, and deduplicate the independently timestamped PVT stream."""
+    with path.open("r", encoding="utf-8", errors="replace") as stream:
+        header_line = stream.readline().replace("\x00", "")
+        if not header_line:
+            raise ValueError(f"RTK-PVT CSV is empty: {path}")
+        header = next(csv.reader([header_line]))
+        expected_columns = len(header)
+        valid_rows = []
+        skipped_lines = []
+        nul_lines = []
+        for line_number, line in enumerate(stream, start=2):
+            if "\x00" in line:
+                nul_lines.append(line_number)
+                line = line.replace("\x00", "")
+            row = next(csv.reader([line]))
+            if not row or all(not field.strip() for field in row):
+                continue
+            if len(row) != expected_columns:
+                skipped_lines.append((line_number, len(row)))
+                continue
+            valid_rows.append(row)
+    if not valid_rows:
+        raise ValueError(f"RTK-PVT CSV contains no complete data rows: {path}")
+    if skipped_lines:
+        details = ", ".join(
+            f"{line} ({count} columns)" for line, count in skipped_lines[:8]
+        )
+        print(
+            f"Warning: skipped {len(skipped_lines)} malformed/incomplete "
+            f"RTK-PVT row(s); expected {expected_columns} columns: {details}"
+        )
+    if nul_lines:
+        print(
+            f"Warning: removed NUL bytes from {len(nul_lines)} RTK-PVT "
+            "line(s) before parsing"
+        )
+    snapshot = io.StringIO()
+    writer = csv.writer(snapshot, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows(valid_rows)
+    snapshot.seek(0)
+    data = np.genfromtxt(
+        snapshot, delimiter=",", names=True, dtype=None, encoding=None
+    )
+    data = np.atleast_1d(data)
+    required = ("timestamp_gpst_s", "ecef_x_m", "ecef_y_m", "ecef_z_m")
+    require_columns(data.dtype.names, required)
+    timestamp = np.asarray(data["timestamp_gpst_s"], dtype=float)
+    position = np.column_stack([data[f"ecef_{axis}_m"] for axis in "xyz"]).astype(float)
+    valid = np.isfinite(timestamp) & np.all(np.isfinite(position), axis=1)
+    timestamp, position = timestamp[valid], position[valid]
+    if timestamp.size == 0:
+        raise ValueError(f"RTK-PVT CSV contains no finite samples: {path}")
+    order = np.argsort(timestamp, kind="stable")
+    timestamp, position = timestamp[order], position[order]
+    timestamp, unique_indices = np.unique(timestamp, return_index=True)
+    return timestamp, position[unique_indices]
 
 
 def xyz(data: np.ndarray, prefix: str, suffix: str) -> np.ndarray:
@@ -219,14 +315,13 @@ def plot_trajectory_2d(
     v_idx = 1 if use_x_as_horizontal else 0  # vertical axis index
 
     # Plot using selected indices
-    axis.plot(points[:, h_idx], points[:, v_idx], color="tab:blue", linewidth=1.2,
-            marker='o', markersize=2,  # Add circular markers
-            label="algorithm estimate")
     if reference is not None:
-        axis.plot(reference[:, h_idx], reference[:, v_idx], color="tab:orange",
-                linewidth=1.2, marker='o', markersize=2,
-                label="ground truth")
-    
+        axis.plot(reference[:, h_idx], reference[:, v_idx], color="#D55E00",
+                  linewidth=1.35, label="ground truth")
+
+    axis.plot(points[:, h_idx], points[:, v_idx], color="#0072B2", linewidth=1.35,
+              label="algorithm estimate")
+
     axis.scatter(points[0, h_idx], points[0, v_idx], color="tab:green",
                  s=42, label="start", zorder=3)
     axis.scatter(points[-1, h_idx], points[-1, v_idx], color="tab:red",
@@ -266,7 +361,7 @@ def overlay_rtk_pvt_trajectory(
 
     axis_2d.plot(
         points[:, 0], points[:, 1], color="tab:purple", linewidth=1.2,
-        marker="o", markersize=2, label="RTK-PVT from ECEF",
+        marker="o", markersize=1, label="RTK-PVT from ECEF",
     )
     axis_2d.scatter(points[0, 0], points[0, 1], color="mediumorchid",
                     marker="^", s=38, label="RTK-PVT start", zorder=3)
@@ -321,29 +416,56 @@ def plot_position_errors(
 ) -> None:
     """Plot synchronized estimate-minus-GT position errors and their norms."""
     for index, (label, color) in enumerate(
-        (("x", "tab:red"), ("y", "tab:green"), ("z", "tab:blue"))
+        ((r"$e_x$", "#D55E00"), (r"$e_y$", "#009E73"),
+         (r"$e_z$", "#0072B2"))
     ):
         component_axis.plot(
-            elapsed, error[:, index], label=f"e{label}", color=color,
+            elapsed, error[:, index], label=label, color=color,
             linewidth=1.0,
         )
     component_axis.axhline(0.0, color="black", linewidth=0.7, alpha=0.6)
     component_axis.set_title("Position error components (estimate − GT)")
     component_axis.set_xlabel("elapsed GNSS time [s]")
     component_axis.set_ylabel("error [m]")
-    component_axis.grid(True, alpha=0.3)
+    component_axis.grid(True, which="major")
+    component_axis.minorticks_on()
+    component_axis.grid(True, which="minor", alpha=0.10, linewidth=0.45)
+    component_axis.margins(x=0.01)
     component_axis.legend(loc="best", ncol=3)
 
     horizontal_error = np.linalg.norm(error[:, :2], axis=1)
     error_3d = np.linalg.norm(error, axis=1)
-    norm_axis.plot(elapsed, horizontal_error, label="horizontal", linewidth=1.0)
-    norm_axis.plot(elapsed, np.abs(error[:, 2]), label="vertical", linewidth=1.0)
-    norm_axis.plot(elapsed, error_3d, label="3D", color="black", linewidth=1.3)
+    norm_axis.plot(elapsed, horizontal_error, label="horizontal",
+                   color="#0072B2", linewidth=1.35)
+    norm_axis.plot(elapsed, np.abs(error[:, 2]), label="vertical",
+                   color="#E69F00", linewidth=1.15)
+    norm_axis.plot(elapsed, error_3d, label="3D", color="#222222", linewidth=1.45)
+    horizontal_rmse = np.sqrt(np.mean(horizontal_error ** 2))
+    horizontal_p95 = np.percentile(horizontal_error, 95.0)
+    norm_axis.axhline(
+        horizontal_rmse, color="#0072B2", linestyle="--", linewidth=0.9,
+        alpha=0.75, label="horizontal RMSE",
+    )
     norm_axis.set_title("Position error magnitude")
     norm_axis.set_xlabel("elapsed GNSS time [s]")
     norm_axis.set_ylabel("error [m]")
-    norm_axis.grid(True, alpha=0.3)
-    norm_axis.legend(loc="best")
+    norm_axis.grid(True, which="major")
+    norm_axis.minorticks_on()
+    norm_axis.grid(True, which="minor", alpha=0.10, linewidth=0.45)
+    norm_axis.margins(x=0.01)
+    norm_axis.legend(loc="upper right", ncol=2)
+    statistics = (
+        f"Horizontal RMSE  {horizontal_rmse:.3f} m\n"
+        f"Horizontal P95     {horizontal_p95:.3f} m\n"
+        f"Horizontal max    {np.max(horizontal_error):.3f} m\n"
+        f"3D RMSE              {np.sqrt(np.mean(error_3d ** 2)):.3f} m"
+    )
+    norm_axis.text(
+        0.012, 0.965, statistics, transform=norm_axis.transAxes,
+        ha="left", va="top", family="monospace", fontsize=9,
+        bbox={"boxstyle": "round,pad=0.45", "facecolor": "white",
+              "edgecolor": "#777777", "alpha": 0.90},
+    )
 
 
 def quaternion_to_euler_degrees(quaternion: np.ndarray) -> np.ndarray:
@@ -376,8 +498,21 @@ def quaternion_to_rotation_matrix(quaternion: np.ndarray) -> np.ndarray:
 
 def main() -> None:
     args = parse_args()
+    configure_plot_style()
     if not args.input.is_file():
         raise FileNotFoundError(f"state CSV does not exist: {args.input}")
+    if args.pvt_max_interpolation_gap <= 0.0:
+        raise ValueError("--pvt-max-interpolation-gap must be positive")
+
+    rtk_pvt_path = args.rtk_pvt
+    if rtk_pvt_path is None and args.input.name.startswith("state_estimate_"):
+        candidate = args.input.with_name(
+            "rtk_pvt_" + args.input.name[len("state_estimate_"):]
+        )
+        if candidate.is_file():
+            rtk_pvt_path = candidate
+    if rtk_pvt_path is not None and not rtk_pvt_path.is_file():
+        raise FileNotFoundError(f"RTK-PVT CSV does not exist: {rtk_pvt_path}")
 
     data = load_state_csv(args.input)
     data = np.atleast_1d(data)
@@ -450,6 +585,8 @@ def main() -> None:
         1, 2, figsize=(15, 7), constrained_layout=True
     )
     error_figure = None
+    pvt_error_figure = None
+    dd_efficiency_figure = None
 
     plot_trajectory(
         local_trajectory_axis,
@@ -508,7 +645,61 @@ def main() -> None:
             "rtk_pvt_valid", "rtk_pvt_timestamp_gpst_s",
             "rtk_pvt_ecef_x_m", "rtk_pvt_ecef_y_m", "rtk_pvt_ecef_z_m",
         )
-        if set(pvt_columns).issubset(available_columns):
+        if rtk_pvt_path is not None:
+            pvt_timestamp, pvt_ecef = load_rtk_pvt_csv(rtk_pvt_path)
+            # LiDAR state timestamps and receiver GPST differ by the configured
+            # fixed GPS-UTC offset. Preserve continuous LiDAR time spacing;
+            # timestamp_gnss_gpst_s is sample-and-hold and unsuitable as the
+            # interpolation abscissa.
+            estimate_timestamp = (
+                timestamp[ecef_mask] + LIDAR_TO_GPST_OFFSET_SECONDS
+            )
+            estimate_ecef = ecef_position_all[ecef_mask]
+            order = np.argsort(estimate_timestamp, kind="stable")
+            estimate_timestamp = estimate_timestamp[order]
+            estimate_ecef = estimate_ecef[order]
+            estimate_timestamp, unique_estimate_indices = np.unique(
+                estimate_timestamp, return_index=True
+            )
+            estimate_ecef = estimate_ecef[unique_estimate_indices]
+
+            right = np.searchsorted(estimate_timestamp, pvt_timestamp, side="left")
+            bracketed = (right > 0) & (right < estimate_timestamp.size)
+            bracket_gap = np.full(pvt_timestamp.shape, np.inf)
+            bracket_gap[bracketed] = (
+                estimate_timestamp[right[bracketed]] -
+                estimate_timestamp[right[bracketed] - 1]
+            )
+            interpolation_mask = (
+                bracketed &
+                (bracket_gap <= args.pvt_max_interpolation_gap)
+            )
+            rejected = int(pvt_timestamp.size - np.count_nonzero(interpolation_mask))
+            pvt_timestamp = pvt_timestamp[interpolation_mask]
+            pvt_ecef = pvt_ecef[interpolation_mask]
+            if pvt_timestamp.size:
+                estimate_at_pvt_ecef = np.column_stack([
+                    np.interp(pvt_timestamp, estimate_timestamp,
+                              estimate_ecef[:, component])
+                    for component in range(3)
+                ])
+                print(
+                    f"RTK-PVT interpolation: source={rtk_pvt_path}, "
+                    f"accepted={pvt_timestamp.size}, rejected={rejected}, "
+                    f"LiDAR-to-GPST offset={LIDAR_TO_GPST_OFFSET_SECONDS:.1f} s, "
+                    f"max bracket={args.pvt_max_interpolation_gap:.3f} s"
+                )
+            else:
+                print(
+                    "Warning: no independent RTK-PVT samples have a valid "
+                    "estimator interpolation bracket"
+                )
+                estimate_at_pvt_ecef = np.empty((0, 3))
+        elif set(pvt_columns).issubset(available_columns):
+            print(
+                "Warning: matching independent rtk_pvt_*.csv was not found; "
+                "using legacy same-row PVT association without interpolation"
+            )
             pvt_timestamp_all = np.asarray(
                 data["rtk_pvt_timestamp_gpst_s"], dtype=float
             )
@@ -517,20 +708,55 @@ def main() -> None:
             ]).astype(float)
             pvt_mask = (
                 (np.asarray(data["rtk_pvt_valid"], dtype=int) == 1)
+                & ecef_mask
                 & np.isfinite(pvt_timestamp_all)
                 & np.all(np.isfinite(pvt_ecef_all), axis=1)
             )
             if np.any(pvt_mask):
-                pvt_timestamp = pvt_timestamp_all[pvt_mask]
-                pvt_ecef = pvt_ecef_all[pvt_mask]
+                pvt_row_indices = np.flatnonzero(pvt_mask)
+                pvt_timestamp = pvt_timestamp_all[pvt_row_indices]
                 # State rows may repeat the most recent PVT measurement.
                 # Retain one point per receiver epoch for a clean trajectory.
                 _, unique_indices = np.unique(pvt_timestamp, return_index=True)
-                pvt_ecef = pvt_ecef[np.sort(unique_indices)]
-                plotted_rtk_pvt = (
-                    pvt_ecef if args.absolute_ecef else
-                    (pvt_ecef - ecef_anchor) @ ecef_from_local
-                )
+                pvt_row_indices = pvt_row_indices[np.sort(unique_indices)]
+                pvt_timestamp = pvt_timestamp_all[pvt_row_indices]
+                pvt_ecef = pvt_ecef_all[pvt_row_indices]
+                estimate_at_pvt_ecef = ecef_position_all[pvt_row_indices]
+
+        if 'pvt_ecef' in locals() and pvt_ecef.size:
+            plotted_rtk_pvt = (
+                pvt_ecef if args.absolute_ecef else
+                (pvt_ecef - ecef_anchor) @ ecef_from_local
+            )
+            # Always express error components in the final fixed local frame,
+            # independent of whether the trajectory itself is plotted as
+            # absolute ECEF. Translation cancels in the position difference.
+            pvt_error = (estimate_at_pvt_ecef - pvt_ecef) @ ecef_from_local
+            pvt_elapsed = pvt_timestamp - pvt_timestamp[0]
+            pvt_error_figure, (pvt_component_axis, pvt_norm_axis) = plt.subplots(
+                2, 1, figsize=(13, 9), constrained_layout=True, sharex=True
+            )
+            plot_position_errors(
+                pvt_component_axis, pvt_norm_axis, pvt_elapsed, pvt_error
+            )
+            pvt_component_axis.set_title(
+                "Local position error components (estimate − RTK-PVT)"
+            )
+            pvt_component_axis.set_ylabel("local error [m]")
+            pvt_norm_axis.set_title("Local position error magnitude vs RTK-PVT")
+            pvt_horizontal = np.linalg.norm(pvt_error[:, :2], axis=1)
+            pvt_3d = np.linalg.norm(pvt_error, axis=1)
+            print(
+                "PVT comparison statistics [m]: "
+                f"samples={pvt_error.shape[0]}, "
+                f"RMSE xyz=({np.sqrt(np.mean(pvt_error[:, 0] ** 2)):.3f}, "
+                f"{np.sqrt(np.mean(pvt_error[:, 1] ** 2)):.3f}, "
+                f"{np.sqrt(np.mean(pvt_error[:, 2] ** 2)):.3f}), "
+                f"horizontal={np.sqrt(np.mean(pvt_horizontal ** 2)):.3f}, "
+                f"horizontal max={np.max(pvt_horizontal):.3f}, "
+                f"3D={np.sqrt(np.mean(pvt_3d ** 2)):.3f}, "
+                f"3D max={np.max(pvt_3d):.3f}"
+            )
         if args.ground_truth:
             if not args.ground_truth.is_file():
                 raise FileNotFoundError(f"ground-truth file does not exist: {args.ground_truth}")
@@ -545,9 +771,12 @@ def main() -> None:
             ])
             plotted_gt = (matched_gt_ecef if args.absolute_ecef else
                           (matched_gt_ecef - ecef_anchor) @ ecef_from_local)
-            # A rigid rotation does not change the error norm. Express the
-            # components in the same frame selected for trajectory plotting.
-            position_error = plotted_ecef - plotted_gt
+            # Report every error component in one fixed local frame. This is
+            # independent of --absolute-ecef, which affects trajectory display
+            # only; the common translation cancels before rotation.
+            position_error = (
+                ecef_position - matched_gt_ecef
+            ) @ ecef_from_local
             error_figure, (error_component_axis, error_norm_axis) = plt.subplots(
                 2, 1, figsize=(13, 9), constrained_layout=True, sharex=True
             )
@@ -557,6 +786,10 @@ def main() -> None:
                 timestamp_ecef - timestamp_ecef[0],
                 position_error,
             )
+            error_component_axis.set_title(
+                "Local position error components (estimate − GT)"
+            )
+            error_component_axis.set_ylabel("local error [m]")
             horizontal_error = np.linalg.norm(position_error[:, :2], axis=1)
             error_3d = np.linalg.norm(position_error, axis=1)
             print(
@@ -582,6 +815,17 @@ def main() -> None:
             f"{ecef_anchor[1]:.3f}, {ecef_anchor[2]:.3f}] m"
         )
         prefix = "ECEF" if args.absolute_ecef else "local"
+
+        if plotted_rtk_pvt is not None:
+            overlay_rtk_pvt_trajectory(
+                ecef_trajectory_axis, ecef_trajectory_2d_axis,
+                plotted_rtk_pvt,
+            )
+            set_equal_3d_axes(
+                ecef_trajectory_axis,
+                np.vstack((plotted_ecef, plotted_rtk_pvt)),
+            )
+
         plot_trajectory(
             ecef_trajectory_axis,
             plotted_ecef,
@@ -596,15 +840,7 @@ def main() -> None:
             (f"{prefix} x [m]", f"{prefix} y [m]"),
             plotted_gt,
         )
-        if plotted_rtk_pvt is not None:
-            overlay_rtk_pvt_trajectory(
-                ecef_trajectory_axis, ecef_trajectory_2d_axis,
-                plotted_rtk_pvt,
-            )
-            set_equal_3d_axes(
-                ecef_trajectory_axis,
-                np.vstack((plotted_ecef, plotted_rtk_pvt)),
-            )
+
         plot_velocity(
             ecef_velocity_axis,
             timestamp_ecef - timestamp_ecef[0],
@@ -672,6 +908,41 @@ def main() -> None:
             axis.text(0.5, 0.5, "Not recorded in this CSV", ha="center",
                       va="center", transform=axis.transAxes)
 
+    dd_columns = (
+        "dd_carrier_candidates_epoch", "dd_carrier_accepted_epoch",
+        "dd_carrier_prefit_rejected_epoch", "dd_carrier_health_rejected_epoch",
+        "dd_carrier_delayed_epoch", "dd_mean_satellite_health_epoch",
+    )
+    if set(dd_columns).issubset(available_columns):
+        dd_values = np.column_stack([data[name] for name in dd_columns]).astype(float)
+        dd_mask = np.isfinite(timestamp) & np.all(np.isfinite(dd_values), axis=1)
+        if np.any(dd_mask):
+            dd_time = timestamp[dd_mask] - timestamp[dd_mask][0]
+            dd = dd_values[dd_mask]
+            dd_efficiency_figure, (dd_count_axis, dd_rate_axis) = plt.subplots(
+                2, 1, figsize=(13, 9), constrained_layout=True, sharex=True
+            )
+            for index, label in enumerate(
+                ("candidates", "accepted", "prefit rejected",
+                 "health rejected", "delayed")
+            ):
+                dd_count_axis.plot(dd_time, dd[:, index], label=label, linewidth=1.0)
+            dd_count_axis.set_title("DD carrier admission efficiency")
+            dd_count_axis.set_ylabel("measurements / state epoch")
+            dd_count_axis.grid(True, alpha=0.3)
+            dd_count_axis.legend(loc="best", ncol=3)
+            acceptance = np.divide(
+                dd[:, 1], dd[:, 0], out=np.zeros(dd.shape[0]), where=dd[:, 0] > 0
+            )
+            dd_rate_axis.plot(dd_time, acceptance, label="acceptance ratio")
+            dd_rate_axis.plot(dd_time, dd[:, 5], label="mean satellite health")
+            dd_rate_axis.set_title("DD carrier acceptance and health")
+            dd_rate_axis.set_xlabel("elapsed LiDAR time [s]")
+            dd_rate_axis.set_ylabel("ratio")
+            dd_rate_axis.set_ylim(-0.02, 1.02)
+            dd_rate_axis.grid(True, alpha=0.3)
+            dd_rate_axis.legend(loc="best")
+
     figures = [
         (trajectory_3d_figure, "3d_trajectories", "3D trajectories"),
         (trajectory_2d_figure, "2d_trajectories", "2D trajectories"),
@@ -680,6 +951,10 @@ def main() -> None:
     ]
     if error_figure is not None:
         figures.append((error_figure, "errors", "Position errors"))
+    if pvt_error_figure is not None:
+        figures.append((pvt_error_figure, "pvt_errors", "RTK-PVT comparison errors"))
+    if dd_efficiency_figure is not None:
+        figures.append((dd_efficiency_figure, "dd_efficiency", "DD carrier efficiency"))
     for figure, _, title in figures:
         figure.suptitle(f"LIGO {title} — {args.input.name}", fontsize=14)
     if args.output:

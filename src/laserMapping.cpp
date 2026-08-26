@@ -308,11 +308,6 @@ void writeStateEstimate(double timestamp, const state_output &state,
     const size_t input_satellites = gnss ? gnss->latestInputSatelliteCount() : 0;
     const size_t valid_satellites = gnss ? gnss->latestValidSatelliteCount() : 0;
     const size_t rtk_satellites = gnss ? gnss->rtkSatelliteDirections().size() : 0;
-    const bool rtk_pvt_valid = gnss && gnss->latest_rtk_pvt_valid;
-    const Eigen::Vector3d rtk_pvt_ecef = rtk_pvt_valid
-        ? gnss->latest_rtk_pvt_ecef
-        : Eigen::Vector3d::Constant(nan);
-
     const auto write_vector = [&](const Eigen::Vector3d &value)
     {
         fout_state << ',' << value.x() << ',' << value.y() << ',' << value.z();
@@ -348,12 +343,13 @@ void writeStateEstimate(double timestamp, const state_output &state,
                << ',' << (gnss ? gnss->rtk_float_ambiguity_count : 0)
                << ',' << (gnss ? gnss->rtk_fixed_ambiguity_count : 0)
                << ',' << (gnss ? gnss->rtk_double_difference_factors : 0)
-               << ',' << static_cast<int>(rtk_pvt_valid)
-               << ',' << (rtk_pvt_valid ? gnss->latest_rtk_pvt_time : nan);
-    write_vector(rtk_pvt_ecef);
-    fout_state << ',' << (rtk_pvt_valid ? gnss->latest_rtk_pvt_carr_soln : 0)
-               << ',' << (rtk_pvt_valid ? gnss->latest_rtk_pvt_diff_soln : 0)
-               << '\n';
+               << ',' << (gnss ? gnss->rtk_carrier_candidates_epoch : 0)
+               << ',' << (gnss ? gnss->rtk_carrier_accepted_epoch : 0)
+               << ',' << (gnss ? gnss->rtk_carrier_prefit_rejected_epoch : 0)
+               << ',' << (gnss ? gnss->rtk_carrier_health_rejected_epoch : 0)
+               << ',' << (gnss ? gnss->rtk_carrier_delayed_epoch : 0)
+               << ',' << (gnss ? gnss->rtk_mean_satellite_health_epoch : 1.0)
+               << ",2\n";
 }
 
 /**
@@ -1957,6 +1953,7 @@ int main(int argc, char** argv)
     }
     fout_out.close();
     fout_state.close();
+    fout_rtk_pvt.close();
     //--------------------------save map-----------------------------------
     /* 1. make sure you have enough memories
     /* 2. noted that pcd save will influence the real-time performences **/
