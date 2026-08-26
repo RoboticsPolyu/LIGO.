@@ -80,8 +80,6 @@ gnss:
     rtk_health_failure_decay: 0.50
     rtk_health_max_sigma_scale: 5.0     # covariance inflation at low health
     # LAMBDA partial ambiguity resolution and fix-and-hold constraints.
-    # Keep float by default: guarded fixing reduced peak horizontal error in
-    # this bag but worsened horizontal RMSE. Enable only for LAMBDA ablation.
     enable_integer_fixing: true
     # This dataset normally has three stable integer-compatible DD arcs after
     # elevation filtering; covariance and ratio gates still protect the fix.
@@ -92,12 +90,12 @@ gnss:
     fixed_ambiguity_sigma_cycles: 0.001
 
     # Optional dual-frequency geometry-free cycle-slip detector.
-    enable_geometry_free_slip: false
+    enable_geometry_free_slip: true
     # The maximum absolute geometry-free residual to accept a carrier-phase factor.
     rtk_geometry_free_slip_threshold: 0.1
     # Dual-frequency Melbourne-Wubbena detector complements GF with an
     # independent code/carrier wide-lane combination.
-    enable_melbourne_wubbena_slip: false
+    enable_melbourne_wubbena_slip: true
     rtk_melbourne_wubbena_slip_threshold: 2.0
     max_satellites: 15
     azimuth_sector_degrees: 18.0
@@ -137,7 +135,7 @@ gnss:
     gnss_dopp_std_thres: 30.0           # doppler std threshold
     gnss_cp_std_thres: 30.0             # carrier phase std threshold
     gnss_cp_time_thres: 100.0           # single-differenced carrier phase factor time threshold
-    gtsam_variable_thres: 3000            # the window size for GNSS obs
+    gtsam_variable_thres: 500            # the window size for GNSS obs
     gtsam_marg_variable_thres: 1
     gnss_sample_period: 0.1             # = 1 / frequency of GNSS obs
     outlier_thres: 1 # 1                # parameter for robust function of GNSS factors

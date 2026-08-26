@@ -159,7 +159,9 @@ def load_state_csv(path: Path) -> np.ndarray:
     )
 
 
-def load_rtk_pvt_csv(path: Path) -> Tuple[np.ndarray, np.ndarray]:
+def load_rtk_pvt_csv(
+    path: Path,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Load, sort, and deduplicate the independently timestamped PVT stream."""
     with path.open("r", encoding="utf-8", errors="replace") as stream:
         header_line = stream.readline().replace("\x00", "")
@@ -205,18 +207,47 @@ def load_rtk_pvt_csv(path: Path) -> Tuple[np.ndarray, np.ndarray]:
         snapshot, delimiter=",", names=True, dtype=None, encoding=None
     )
     data = np.atleast_1d(data)
-    required = ("timestamp_gpst_s", "ecef_x_m", "ecef_y_m", "ecef_z_m")
+    required = (
+        "timestamp_gpst_s", "ecef_x_m", "ecef_y_m", "ecef_z_m",
+        "carr_soln", "diff_soln",
+    )
     require_columns(data.dtype.names, required)
     timestamp = np.asarray(data["timestamp_gpst_s"], dtype=float)
     position = np.column_stack([data[f"ecef_{axis}_m"] for axis in "xyz"]).astype(float)
+    def parse_uint8_csv_field(values: np.ndarray) -> np.ndarray:
+        """Accept corrected decimal fields and legacy raw uint8 characters."""
+        parsed = []
+        for value in np.atleast_1d(values):
+            text = str(value).strip()
+            if not text:  # legacy uint8 value zero was a NUL byte
+                parsed.append(0)
+            elif text.lstrip("+-").isdigit():
+                parsed.append(int(text))
+            elif len(text) == 1:
+                parsed.append(ord(text))
+            else:
+                raise ValueError(f"invalid uint8 CSV field: {value!r}")
+        return np.asarray(parsed, dtype=int)
+
+    carrier_solution = parse_uint8_csv_field(data["carr_soln"])
+    differential_solution = parse_uint8_csv_field(data["diff_soln"])
     valid = np.isfinite(timestamp) & np.all(np.isfinite(position), axis=1)
     timestamp, position = timestamp[valid], position[valid]
+    carrier_solution = carrier_solution[valid]
+    differential_solution = differential_solution[valid]
     if timestamp.size == 0:
         raise ValueError(f"RTK-PVT CSV contains no finite samples: {path}")
     order = np.argsort(timestamp, kind="stable")
     timestamp, position = timestamp[order], position[order]
+    carrier_solution = carrier_solution[order]
+    differential_solution = differential_solution[order]
     timestamp, unique_indices = np.unique(timestamp, return_index=True)
-    return timestamp, position[unique_indices]
+    return (
+        timestamp,
+        position[unique_indices],
+        carrier_solution[unique_indices],
+        differential_solution[unique_indices],
+    )
 
 
 def xyz(data: np.ndarray, prefix: str, suffix: str) -> np.ndarray:
@@ -351,7 +382,7 @@ def overlay_rtk_pvt_trajectory(
         return
     axis_3d.plot(
         points[:, 0], points[:, 1], points[:, 2], color="tab:purple",
-        linewidth=1.2, label="RTK-PVT from ECEF",
+        linewidth=0.65, alpha=0.75, label="RTK-PVT from ECEF",
     )
     axis_3d.scatter(*points[0], color="mediumorchid", marker="^", s=38,
                     label="RTK-PVT start", depthshade=False)
@@ -360,14 +391,156 @@ def overlay_rtk_pvt_trajectory(
     axis_3d.legend(loc="best")
 
     axis_2d.plot(
-        points[:, 0], points[:, 1], color="tab:purple", linewidth=1.2,
-        marker="o", markersize=1, label="RTK-PVT from ECEF",
+        points[:, 0], points[:, 1], color="tab:purple", linewidth=0.65,
+        alpha=0.75, label="RTK-PVT from ECEF",
     )
     axis_2d.scatter(points[0, 0], points[0, 1], color="mediumorchid",
                     marker="^", s=38, label="RTK-PVT start", zorder=3)
     axis_2d.scatter(points[-1, 0], points[-1, 1], color="indigo",
                     marker="^", s=38, label="RTK-PVT end", zorder=3)
     axis_2d.legend(loc="best")
+
+
+def overlay_fixed_solution_points(
+    axis_3d: plt.Axes,
+    axis_2d: plt.Axes,
+    points: np.ndarray,
+    fixed_mask: np.ndarray,
+    label_prefix: str,
+    marker: str,
+) -> None:
+    """Mark a sparse subset of fixed epochs; full status belongs on a timeline."""
+    fixed_indices = np.flatnonzero(fixed_mask)
+    if fixed_indices.size == 0:
+        return
+    # Dense receiver output otherwise turns the trajectory into a thick band.
+    maximum_markers = 120
+    stride = max(1, int(np.ceil(fixed_indices.size / maximum_markers)))
+    selected = points[fixed_indices[::stride]]
+    label = f"{label_prefix}: fixed epochs (n={fixed_indices.size})"
+    marker_colors = ({"color": "#009E73"} if marker == "x" else
+                     {"facecolors": "none", "edgecolors": "#009E73"})
+    axis_3d.scatter(
+        selected[:, 0], selected[:, 1], selected[:, 2],
+        marker=marker, s=13, alpha=0.90, linewidths=0.65, label=label,
+        depthshade=False, zorder=5, **marker_colors,
+    )
+    axis_2d.scatter(
+        selected[:, 0], selected[:, 1], marker=marker, s=13,
+        alpha=0.90, linewidths=0.65, label=label, zorder=5,
+        **marker_colors,
+    )
+    axis_3d.legend(loc="best")
+    axis_2d.legend(loc="best")
+
+
+def plot_receiver_solution_timeline(
+    timestamp: np.ndarray,
+    carrier_solution: np.ndarray,
+    differential_solution: np.ndarray,
+    estimate_timestamp: np.ndarray,
+    estimate_fixed: np.ndarray,
+) -> plt.Figure:
+    """Plot independent receiver and estimator RTK statuses on one time base."""
+    time_origin = min(timestamp[0], estimate_timestamp[0])
+    elapsed = timestamp - time_origin
+    estimate_elapsed = estimate_timestamp - time_origin
+    figure, (carrier_axis, estimate_axis, differential_axis) = plt.subplots(
+        3, 1, figsize=(13, 7.4), constrained_layout=True, sharex=True
+    )
+    carrier_axis.step(elapsed, carrier_solution, where="post", color="#303030",
+                      linewidth=0.75)
+    for value, label, color in (
+        (0, "None", "#7F7F7F"), (1, "Float", "#E69F00"),
+        (2, "Fixed", "#009E73"),
+    ):
+        mask = carrier_solution == value
+        carrier_axis.scatter(elapsed[mask], carrier_solution[mask], s=4,
+                             color=color, alpha=0.65, label=label)
+    carrier_axis.set_yticks((0, 1, 2), ("None", "Float", "Fixed"))
+    carrier_axis.set_ylim(-0.35, 2.35)
+    carrier_axis.set_ylabel("carrier solution")
+    carrier_axis.set_title("Receiver PVT solution status")
+    carrier_axis.grid(True, axis="x")
+    carrier_axis.legend(loc="upper right", ncol=3)
+
+    estimate_numeric = estimate_fixed.astype(int)
+    estimate_axis.step(
+        estimate_elapsed, estimate_numeric, where="post", color="#0072B2",
+        linewidth=0.8,
+    )
+    estimate_axis.scatter(
+        estimate_elapsed[~estimate_fixed], estimate_numeric[~estimate_fixed],
+        s=3, color="#7F7F7F", alpha=0.45, label="Not fixed",
+    )
+    estimate_axis.scatter(
+        estimate_elapsed[estimate_fixed], estimate_numeric[estimate_fixed],
+        s=4, color="#009E73", alpha=0.70, label="Fixed / fixed hold",
+    )
+    estimate_axis.set_yticks((0, 1), ("Not fixed", "Fixed"))
+    estimate_axis.set_ylim(-0.25, 1.25)
+    estimate_axis.set_ylabel("estimator status")
+    estimate_axis.set_title("LIGO ambiguity-resolution status (state_estimate)")
+    estimate_axis.grid(True, axis="x")
+    estimate_axis.legend(loc="upper right", ncol=2)
+
+    differential_axis.step(
+        elapsed, differential_solution, where="post", color="#0072B2",
+        linewidth=0.8,
+    )
+    differential_axis.set_yticks((0, 1), ("No", "Yes"))
+    differential_axis.set_ylim(-0.25, 1.25)
+    differential_axis.set_xlabel("elapsed common GPST [s]")
+    differential_axis.set_ylabel("differential")
+    differential_axis.grid(True, axis="x")
+    return figure
+
+
+def shade_fixed_solution_regions(
+    axes: Iterable[plt.Axes],
+    elapsed: np.ndarray,
+    fixed_mask: np.ndarray,
+) -> None:
+    """Shade contiguous estimator FIXED/FIXED_HOLD intervals on time plots."""
+    elapsed = np.asarray(elapsed, dtype=float)
+    fixed_mask = np.asarray(fixed_mask, dtype=bool)
+    finite = np.isfinite(elapsed)
+    elapsed, fixed_mask = elapsed[finite], fixed_mask[finite]
+    if elapsed.size == 0 or not np.any(fixed_mask):
+        return
+
+    order = np.argsort(elapsed, kind="stable")
+    elapsed, fixed_mask = elapsed[order], fixed_mask[order]
+    typical_step = (
+        float(np.median(np.diff(elapsed))) if elapsed.size > 1 else 0.1
+    )
+    typical_step = max(typical_step, 1.0e-3)
+    axes = tuple(axes)
+    original_limits = [axis.get_xlim() for axis in axes]
+    # State status is valid from its row until the next state row. Merge
+    # consecutive fixed rows into one clean background block.
+    padded = np.r_[False, fixed_mask, False]
+    starts = np.flatnonzero(~padded[:-1] & padded[1:])
+    stops = np.flatnonzero(padded[:-1] & ~padded[1:])
+    for region_index, (start, stop) in enumerate(zip(starts, stops)):
+        left = elapsed[start]
+        right = elapsed[stop] if stop < elapsed.size else elapsed[-1] + typical_step
+        for axis, limits in zip(axes, original_limits):
+            visible_left = max(left, limits[0])
+            visible_right = min(right, limits[1])
+            if visible_right <= visible_left:
+                continue
+            axis.axvspan(
+                visible_left, visible_right, color="#009E73", alpha=0.12,
+                linewidth=0,
+                label="LIGO fixed ambiguity solution" if region_index == 0 else None,
+                zorder=0,
+            )
+    for axis, limits in zip(axes, original_limits):
+        axis.set_xlim(limits)
+        handles, labels = axis.get_legend_handles_labels()
+        if labels:
+            axis.legend(loc="best")
 
 
 def plot_velocity(
@@ -586,6 +759,7 @@ def main() -> None:
     )
     error_figure = None
     pvt_error_figure = None
+    pvt_solution_figure = None
     dd_efficiency_figure = None
 
     plot_trajectory(
@@ -609,6 +783,24 @@ def main() -> None:
         ecef_velocity = ecef_velocity_all[ecef_mask]
         timestamp_ecef = timestamp[ecef_mask]
         available_columns = set(data.dtype.names or ())
+        estimate_gpst_timestamp = (
+            timestamp_ecef + LIDAR_TO_GPST_OFFSET_SECONDS
+        )
+        if "rtk_fix_status" in available_columns:
+            estimate_rtk_status = np.asarray(
+                data["rtk_fix_status"], dtype=str
+            )[ecef_mask]
+            # FIXED and FIXED_HOLD are both estimator-fixed solutions. Do not
+            # infer this flag from the receiver PVT carrier solution.
+            estimate_fixed_mask = np.char.startswith(
+                np.char.upper(estimate_rtk_status), "FIXED"
+            )
+        else:
+            estimate_fixed_mask = np.zeros(timestamp_ecef.size, dtype=bool)
+            print(
+                "Warning: state CSV has no rtk_fix_status; estimator fixed "
+                "epochs cannot be marked"
+            )
         anchor_columns = tuple(f"anchor_e0_{axis}_m" for axis in "xyz")
         alignment_columns = tuple(
             f"alignment_p0_q_{component}" for component in ("w", "x", "y", "z")
@@ -641,12 +833,15 @@ def main() -> None:
         plotted_ecef = ecef_position if args.absolute_ecef else estimate_local_from_ecef
         plotted_gt = None
         plotted_rtk_pvt = None
+        pvt_carrier_solution = np.empty(0, dtype=int)
+        pvt_differential_solution = np.empty(0, dtype=int)
         pvt_columns = (
             "rtk_pvt_valid", "rtk_pvt_timestamp_gpst_s",
             "rtk_pvt_ecef_x_m", "rtk_pvt_ecef_y_m", "rtk_pvt_ecef_z_m",
         )
         if rtk_pvt_path is not None:
-            pvt_timestamp, pvt_ecef = load_rtk_pvt_csv(rtk_pvt_path)
+            (pvt_timestamp, pvt_ecef, pvt_carrier_solution,
+             pvt_differential_solution) = load_rtk_pvt_csv(rtk_pvt_path)
             # LiDAR state timestamps and receiver GPST differ by the configured
             # fixed GPS-UTC offset. Preserve continuous LiDAR time spacing;
             # timestamp_gnss_gpst_s is sample-and-hold and unsuitable as the
@@ -677,6 +872,8 @@ def main() -> None:
             rejected = int(pvt_timestamp.size - np.count_nonzero(interpolation_mask))
             pvt_timestamp = pvt_timestamp[interpolation_mask]
             pvt_ecef = pvt_ecef[interpolation_mask]
+            pvt_carrier_solution = pvt_carrier_solution[interpolation_mask]
+            pvt_differential_solution = pvt_differential_solution[interpolation_mask]
             if pvt_timestamp.size:
                 estimate_at_pvt_ecef = np.column_stack([
                     np.interp(pvt_timestamp, estimate_timestamp,
@@ -722,6 +919,10 @@ def main() -> None:
                 pvt_timestamp = pvt_timestamp_all[pvt_row_indices]
                 pvt_ecef = pvt_ecef_all[pvt_row_indices]
                 estimate_at_pvt_ecef = ecef_position_all[pvt_row_indices]
+                # Legacy same-row state logs did not store receiver solution
+                # flags. Only the independent rtk_pvt CSV is authoritative.
+                pvt_carrier_solution = np.zeros(pvt_timestamp.size, dtype=int)
+                pvt_differential_solution = np.zeros(pvt_timestamp.size, dtype=int)
 
         if 'pvt_ecef' in locals() and pvt_ecef.size:
             plotted_rtk_pvt = (
@@ -733,11 +934,21 @@ def main() -> None:
             # absolute ECEF. Translation cancels in the position difference.
             pvt_error = (estimate_at_pvt_ecef - pvt_ecef) @ ecef_from_local
             pvt_elapsed = pvt_timestamp - pvt_timestamp[0]
+            pvt_solution_figure = plot_receiver_solution_timeline(
+                pvt_timestamp, pvt_carrier_solution,
+                pvt_differential_solution,
+                estimate_gpst_timestamp, estimate_fixed_mask,
+            )
             pvt_error_figure, (pvt_component_axis, pvt_norm_axis) = plt.subplots(
                 2, 1, figsize=(13, 9), constrained_layout=True, sharex=True
             )
             plot_position_errors(
                 pvt_component_axis, pvt_norm_axis, pvt_elapsed, pvt_error
+            )
+            shade_fixed_solution_regions(
+                (pvt_component_axis, pvt_norm_axis),
+                estimate_gpst_timestamp - pvt_timestamp[0],
+                estimate_fixed_mask,
             )
             pvt_component_axis.set_title(
                 "Local position error components (estimate − RTK-PVT)"
@@ -820,6 +1031,18 @@ def main() -> None:
             overlay_rtk_pvt_trajectory(
                 ecef_trajectory_axis, ecef_trajectory_2d_axis,
                 plotted_rtk_pvt,
+            )
+            # Receiver reference and estimator use their own independent fix
+            # states and timestamps. Never copy carr_soln onto the estimate.
+            overlay_fixed_solution_points(
+                ecef_trajectory_axis, ecef_trajectory_2d_axis,
+                plotted_rtk_pvt, pvt_carrier_solution == 2,
+                "RTK-PVT", "o",
+            )
+            overlay_fixed_solution_points(
+                ecef_trajectory_axis, ecef_trajectory_2d_axis,
+                plotted_ecef, estimate_fixed_mask,
+                "LIGO estimate", "x",
             )
             set_equal_3d_axes(
                 ecef_trajectory_axis,
@@ -953,6 +1176,8 @@ def main() -> None:
         figures.append((error_figure, "errors", "Position errors"))
     if pvt_error_figure is not None:
         figures.append((pvt_error_figure, "pvt_errors", "RTK-PVT comparison errors"))
+    if pvt_solution_figure is not None:
+        figures.append((pvt_solution_figure, "pvt_solution", "RTK-PVT solution status"))
     if dd_efficiency_figure is not None:
         figures.append((dd_efficiency_figure, "dd_efficiency", "DD carrier efficiency"))
     for figure, _, title in figures:

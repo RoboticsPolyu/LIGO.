@@ -360,6 +360,7 @@ void readParameters(ros::NodeHandle &nh)
         nh.param<double>("gnss/alignment_anchor_prior_m",
                          p_gnss->alignment_anchor_prior_m, 5.0);
         p_gnss->p_assign->initNoises();
+        p_gnss->configureFixedLagSmoother();
     }
     else
     {

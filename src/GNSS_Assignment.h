@@ -58,6 +58,7 @@
 #include <gtsam/nonlinear/NonlinearEquality.h>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
 #include <gtsam/nonlinear/ISAM2.h>
+#include <gtsam/nonlinear/IncrementalFixedLagSmoother.h>
 #include <fstream>
 
 #include <gnss_factor/gnss_cp_factor_nor.hpp>
@@ -121,7 +122,15 @@ class GNSSAssignment
         gtsam::Values initialEstimate; // store initial values of the node //
 
         gtsam::Values isamCurrentEstimate; // 
+        std::shared_ptr<gtsam::IncrementalFixedLagSmoother> smoother;
+        // Kept only while the obsolete manual factor-deletion helper is
+        // removed; all live estimation uses smoother/optimizer().
         gtsam::ISAM2 isam;
+
+        const gtsam::ISAM2 &optimizer() const
+        {
+            return smoother->getISAM2();
+        }
 
         double prior_noise = 0.01;
         double marg_noise = 0.01;

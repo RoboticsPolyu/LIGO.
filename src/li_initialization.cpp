@@ -103,8 +103,11 @@ void rtk_pvt_callback(const GnssPVTSolnMsgConstPtr &groundt_pvt)
         fout_rtk_pvt << ts << ',' << ecef.x() << ',' << ecef.y() << ','
                      << ecef.z() << ',' << groundt_pvt->latitude << ','
                      << groundt_pvt->longitude << ',' << groundt_pvt->altitude
-                     << ',' << groundt_pvt->carr_soln << ','
-                     << groundt_pvt->diff_soln << '\n';
+                     // uint8_t is streamed as a character by iostream. Cast
+                     // explicitly so solution flags remain numeric CSV fields.
+                     << ',' << static_cast<unsigned int>(groundt_pvt->carr_soln)
+                     << ',' << static_cast<unsigned int>(groundt_pvt->diff_soln)
+                     << '\n';
     }
     // When configured as the alignment source, feed the same sample into the
     // initialization buffer. Otherwise that buffer contains file-backed GT.

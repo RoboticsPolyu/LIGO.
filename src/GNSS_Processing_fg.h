@@ -206,6 +206,8 @@ class GNSSProcess
   
   /// Commit pending factors, enforce the fixed-lag window, and calculate an estimate.
   void runISAM2opt(void);
+  /// Recreate the true fixed-lag smoother after YAML parameters are loaded.
+  void configureFixedLagSmoother();
   /// Compute primary-frequency pseudorange/Doppler satellite terms and weights.
   void GnssPsrDoppMeas(const ObsPtr &obs_, const EphemBasePtr &ephem_);
   /// Compute satellite position/velocity for carrier-factor geometry.
@@ -371,6 +373,7 @@ class GNSSProcess
     std::map<std::pair<uint32_t, uint8_t>, uint32_t> reference_satellites_;
     size_t next_ambiguity_id_ = 0;
     bool rtk_dd_added_this_epoch_ = false;
+    double current_smoother_timestamp_ = 0.0;
     std::vector<RtkSatelliteDirection> raw_satellite_directions_;
     std::vector<RtkSatelliteDirection> valid_satellite_directions_;
     std::vector<RtkSatelliteDirection> rtk_satellite_directions_;

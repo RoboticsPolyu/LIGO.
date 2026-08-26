@@ -42,6 +42,7 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <sstream>
 
@@ -276,12 +277,24 @@ void GNSSProcess::Reset()
     pre_integration->repropagate(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
   }
 
-  // iSAM2 is recreated because Reset() starts an entirely new graph, rather
-  // than continuing to relinearize variables from the previous trajectory.
+  configureFixedLagSmoother();
+}
+
+void GNSSProcess::configureFixedLagSmoother()
+{
   gtsam::ISAM2Params parameters;
   parameters.relinearizeThreshold = 0.1;
-  parameters.relinearizeSkip = 5; // may matter? improtant!
-  p_assign->isam = gtsam::ISAM2(parameters);
+  parameters.relinearizeSkip = 5;
+  parameters.findUnusedFactorSlots = true;
+  const double lag_seconds = std::max(
+      gnss_sample_period,
+      static_cast<double>(std::max(1, delete_thred)) * gnss_sample_period);
+  p_assign->smoother =
+      std::make_shared<gtsam::IncrementalFixedLagSmoother>(lag_seconds,
+                                                           parameters);
+  ROS_INFO_STREAM("Configured IncrementalFixedLagSmoother: epochs="
+                  << std::max(1, delete_thred)
+                  << " lag_s=" << lag_seconds);
 }
 
 void GNSSProcess::inputIonoParams(double ts, const std::vector<double> &iono_params) 
@@ -499,60 +512,50 @@ void GNSSProcess::processGNSS(const std::vector<ObsPtr> &gnss_meas, state_output
 
 void GNSSProcess::runISAM2opt(void) //
 {
-  gtsam::FactorIndices delete_factor;
-  gtsam::FactorIndices().swap(delete_factor);
+  if (!p_assign->smoother)
+    configureFixedLagSmoother();
 
-  if (gnss_ready)
-  {
-    bool delete_happen = false;
-    if (frame_num - frame_delete > delete_thred) // (graph_whole1.size() - index_delete > 4000)
-    {
-      // Collect all factors owned by frames leaving the active graph window.
-      delete_happen = true;
-    while (frame_num - frame_delete > delete_thred) // (graph_whole1.size() - index_delete > 3000)
-    { 
-      if (!p_assign->factor_id_frame.empty())       
-      {
-        // if (frame_delete > 0)
-        {
-        for (size_t i = 0; i < p_assign->factor_id_frame[0].size(); i++)
-        {
-          {
-            delete_factor.push_back(p_assign->factor_id_frame[0][i]);
-          }
-        }
-        // index_delete += p_assign->factor_id_frame[0].size();
-        }
-      
-        p_assign->factor_id_frame.pop_front();
-        frame_delete ++;
-      }
-      if (p_assign->factor_id_frame.empty()) break;
-    }
-    }
+  gtsam::FixedLagSmoother::KeyTimestampMap timestamps;
+  for (const gtsam::Key key : p_assign->initialEstimate.keys())
+    timestamps[key] = current_smoother_timestamp_;
 
-    if (delete_happen)
-    {
-      // GNSSAssignment remaps factor identifiers while marginalizing/removing
-      // old variables, so this path replaces the ordinary update below.
-      p_assign->delete_variables(nolidar, frame_delete, frame_num, id_accumulate, delete_factor);
-    }
-    else
-    {
-      p_assign->isam.update(p_assign->gtSAMgraph, p_assign->initialEstimate);
-      p_assign->gtSAMgraph.resize(0); // will the initialEstimate change?
-      p_assign->initialEstimate.clear();
-      p_assign->isam.update();
-    }
-  }
-  else
+  // E(0)/P(0) are persistent global alignment variables. Refreshing their
+  // timestamp prevents the fixed-lag smoother from marginalizing them while
+  // it summarizes old navigation states into linear marginal factors.
+  if (p_assign->initialEstimate.exists(E(0)) ||
+      p_assign->optimizer().valueExists(E(0)))
+    timestamps[E(0)] = current_smoother_timestamp_;
+  if (p_assign->initialEstimate.exists(P(0)) ||
+      p_assign->optimizer().valueExists(P(0)))
+    timestamps[P(0)] = current_smoother_timestamp_;
+
+  // An ambiguity is persistent only for its current continuous arc. Stale
+  // ambiguity variables retain their last timestamp and are marginalized.
+  for (const auto &entry : ambiguities_)
   {
-    p_assign->isam.update(p_assign->gtSAMgraph, p_assign->initialEstimate);
-    p_assign->gtSAMgraph.resize(0); // will the initialEstimate change?
-    p_assign->initialEstimate.clear();
-    p_assign->isam.update();
+    const AmbiguityState &ambiguity = entry.second;
+    if (rtkArcIsContinuous(ambiguity.last_timestamp,
+                           current_smoother_timestamp_,
+                           rtk_ambiguity_gap_tolerance))
+      timestamps[ambiguity.key] = current_smoother_timestamp_;
   }
-  p_assign->isamCurrentEstimate = p_assign->isam.calculateEstimate();
+
+  p_assign->smoother->update(p_assign->gtSAMgraph,
+                             p_assign->initialEstimate, timestamps);
+  p_assign->gtSAMgraph.resize(0);
+  p_assign->initialEstimate.clear();
+  p_assign->isamCurrentEstimate = p_assign->smoother->calculateEstimate();
+
+  // Retain the frame-index boundary only for legacy carrier-history indexing;
+  // GTSAM variable marginalization itself is owned by the smoother.
+  const size_t desired_frame_delete = frame_num > delete_thred
+      ? static_cast<size_t>(frame_num - delete_thred) : 0;
+  while (frame_delete < desired_frame_delete)
+  {
+    if (!p_assign->factor_id_frame.empty())
+      p_assign->factor_id_frame.pop_front();
+    ++frame_delete;
+  }
 
   const bool check_state_epoch =
       rtk_debug_epoch_interval <= 1 ||
@@ -686,6 +689,7 @@ bool GNSSProcess::GNSSLIAlign()
     anc_ecef -= R_ecef_enu * mean_antenna_position;
   }
   para_rcv_dt[4 * wind_size] = rough_xyzt(3 + dt_idx);
+    current_smoother_timestamp_ = initialization_time;
     // Seed graph priors only after a valid anchor/alignment has been found.
     SetInit();
     frame_num = 1; // frame_count;
@@ -819,6 +823,7 @@ bool GNSSProcess::Evaluate(state_output &state)
   }
 
   double time_current = time2sec(gnss_meas_buf[0][0]->time);
+  current_smoother_timestamp_ = time_current;
   double delta_t = time_current - last_gnss_time;
 
   gtsam::Rot3 rel_rot; // = gtsam::Rot3(pre_integration->delta_q);
@@ -2059,49 +2064,70 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
     if (fixed_wide_lanes_.count(keys) == 0) lane_pairs.push_back(pair);
   }
 
+  Eigen::VectorXd cached_lane_float;
+  Eigen::MatrixXd cached_lane_covariance;
+  std::vector<size_t> lane_covariance_indices(lane_pairs.size());
+  std::iota(lane_covariance_indices.begin(), lane_covariance_indices.end(), 0);
+
   while (lane_pairs.size() >= 2)
   {
     try
     {
-      gtsam::KeyVector raw_keys;
-      std::vector<std::pair<size_t, size_t>> transform_indices;
-      raw_keys.reserve(2 * lane_pairs.size());
-      transform_indices.reserve(lane_pairs.size());
-      for (const LanePair &pair : lane_pairs)
+      // jointMarginalCovariance is the expensive operation. Compute the full
+      // lane covariance once; removing a weak lane only requires selecting a
+      // principal submatrix of that same marginal covariance.
+      if (cached_lane_float.size() == 0)
       {
-        const size_t primary_index = raw_keys.size();
-        raw_keys.push_back(pair.primary->state->key);
-        const size_t secondary_index = raw_keys.size();
-        raw_keys.push_back(pair.secondary->state->key);
-        transform_indices.push_back({primary_index, secondary_index});
-      }
-      const gtsam::JointMarginal joint =
-          p_assign->isam.jointMarginalCovariance(raw_keys);
-      Eigen::VectorXd raw_float(raw_keys.size());
-      Eigen::MatrixXd raw_covariance(raw_keys.size(), raw_keys.size());
-      for (size_t row = 0; row < raw_keys.size(); ++row)
-      {
-        const LanePair &row_pair = lane_pairs[row / 2];
-        const AmbiguityState *row_state = row % 2 == 0
-            ? row_pair.primary->state : row_pair.secondary->state;
-        raw_float[row] =
-            p_assign->isamCurrentEstimate.at<gtsam::Vector1>(raw_keys[row])[0] /
-            row_state->wavelength;
-        for (size_t column = 0; column < raw_keys.size(); ++column)
+        gtsam::KeyVector raw_keys;
+        std::vector<std::pair<size_t, size_t>> transform_indices;
+        raw_keys.reserve(2 * lane_pairs.size());
+        transform_indices.reserve(lane_pairs.size());
+        for (const LanePair &pair : lane_pairs)
         {
-          const LanePair &column_pair = lane_pairs[column / 2];
-          const AmbiguityState *column_state = column % 2 == 0
-              ? column_pair.primary->state : column_pair.secondary->state;
-          raw_covariance(row, column) =
-              joint.at(raw_keys[row], raw_keys[column])(0, 0) /
-              (row_state->wavelength * column_state->wavelength);
+          const size_t primary_index = raw_keys.size();
+          raw_keys.push_back(pair.primary->state->key);
+          const size_t secondary_index = raw_keys.size();
+          raw_keys.push_back(pair.secondary->state->key);
+          transform_indices.push_back({primary_index, secondary_index});
         }
+        const gtsam::JointMarginal joint =
+          p_assign->optimizer().jointMarginalCovariance(raw_keys);
+        Eigen::VectorXd raw_float(raw_keys.size());
+        Eigen::MatrixXd raw_covariance(raw_keys.size(), raw_keys.size());
+        for (size_t row = 0; row < raw_keys.size(); ++row)
+        {
+          const LanePair &row_pair = lane_pairs[row / 2];
+          const AmbiguityState *row_state = row % 2 == 0
+              ? row_pair.primary->state : row_pair.secondary->state;
+          raw_float[row] =
+              p_assign->isamCurrentEstimate.at<gtsam::Vector1>(raw_keys[row])[0] /
+              row_state->wavelength;
+          for (size_t column = 0; column < raw_keys.size(); ++column)
+          {
+            const LanePair &column_pair = lane_pairs[column / 2];
+            const AmbiguityState *column_state = column % 2 == 0
+                ? column_pair.primary->state : column_pair.secondary->state;
+            raw_covariance(row, column) =
+                joint.at(raw_keys[row], raw_keys[column])(0, 0) /
+                (row_state->wavelength * column_state->wavelength);
+          }
+        }
+        const Eigen::MatrixXd transform =
+            ligo::wideLaneTransform(raw_keys.size(), transform_indices);
+        cached_lane_float = transform * raw_float;
+        cached_lane_covariance =
+            transform * raw_covariance * transform.transpose();
       }
-      const Eigen::MatrixXd transform =
-          ligo::wideLaneTransform(raw_keys.size(), transform_indices);
-      const Eigen::VectorXd lane_float = transform * raw_float;
-      const Eigen::MatrixXd lane_covariance =
-          transform * raw_covariance * transform.transpose();
+
+      Eigen::VectorXd lane_float(lane_pairs.size());
+      Eigen::MatrixXd lane_covariance(lane_pairs.size(), lane_pairs.size());
+      for (size_t row = 0; row < lane_pairs.size(); ++row)
+      {
+        lane_float[row] = cached_lane_float[lane_covariance_indices[row]];
+        for (size_t column = 0; column < lane_pairs.size(); ++column)
+          lane_covariance(row, column) = cached_lane_covariance(
+              lane_covariance_indices[row], lane_covariance_indices[column]);
+      }
 
       size_t worst_index = 0;
       double worst_std = -1.0;
@@ -2119,6 +2145,8 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
       if (!lane_covariance.allFinite() || worst_std > lambda_max_std_cycles)
       {
         lane_pairs.erase(lane_pairs.begin() + worst_index);
+        lane_covariance_indices.erase(
+            lane_covariance_indices.begin() + worst_index);
         continue;
       }
       const LambdaResult lane_result =
@@ -2131,6 +2159,8 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
       if (!lane_result.valid || lane_ratio < lambda_ratio_threshold)
       {
         lane_pairs.erase(lane_pairs.begin() + worst_index);
+        lane_covariance_indices.erase(
+            lane_covariance_indices.begin() + worst_index);
         continue;
       }
 
@@ -2150,10 +2180,18 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
         fixed_wide_lanes_.insert({pair.primary->state->key,
                                   pair.secondary->state->key});
       }
-      p_assign->isam.update(p_assign->gtSAMgraph, gtsam::Values());
+      gtsam::FixedLagSmoother::KeyTimestampMap fixed_timestamps;
+      fixed_timestamps[E(0)] = current_smoother_timestamp_;
+      fixed_timestamps[P(0)] = current_smoother_timestamp_;
+      for (const LanePair &pair : lane_pairs)
+      {
+        fixed_timestamps[pair.primary->state->key] = current_smoother_timestamp_;
+        fixed_timestamps[pair.secondary->state->key] = current_smoother_timestamp_;
+      }
+      p_assign->smoother->update(p_assign->gtSAMgraph, gtsam::Values(),
+                                 fixed_timestamps);
       p_assign->gtSAMgraph.resize(0);
-      p_assign->isam.update();
-      p_assign->isamCurrentEstimate = p_assign->isam.calculateEstimate();
+      p_assign->isamCurrentEstimate = p_assign->smoother->calculateEstimate();
       ROS_INFO_STREAM("[RTK-WL] FIX SUCCESS fixed=" << lane_pairs.size()
                       << " ratio=" << lane_ratio
                       << "; continuing with conditional raw/NL resolution");
@@ -2201,36 +2239,59 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
                     << " ratio_threshold=" << lambda_ratio_threshold
                     << " max_std_cycles=" << lambda_max_std_cycles);
 
+  Eigen::VectorXd cached_floating;
+  Eigen::MatrixXd cached_covariance;
+  std::vector<size_t> covariance_indices(eligible.size());
+  std::iota(covariance_indices.begin(), covariance_indices.end(), 0);
+
   // Partial ambiguity resolution: remove the least precise ambiguity and retry
-  // rather than rejecting an otherwise strong subset.
+  // rather than rejecting an otherwise strong subset. The expensive joint
+  // marginal is evaluated once; each retry uses its exact principal submatrix.
   while (eligible.size() >= minimum)
   {
     try
     {
-      gtsam::KeyVector keys;
-      keys.reserve(eligible.size());
-      for (const EligibleAmbiguity &ambiguity : eligible)
-        keys.push_back(ambiguity.state->key);
-      const gtsam::JointMarginal joint =
-          p_assign->isam.jointMarginalCovariance(keys);
+      if (cached_floating.size() == 0)
+      {
+        gtsam::KeyVector keys;
+        keys.reserve(eligible.size());
+        for (const EligibleAmbiguity &ambiguity : eligible)
+          keys.push_back(ambiguity.state->key);
+        const gtsam::JointMarginal joint =
+            p_assign->optimizer().jointMarginalCovariance(keys);
 
-      // Ambiguities are stored in metres in the graph. LAMBDA requires cycles,
-      // so scale both the mean and every joint-covariance block by wavelength.
+        // Ambiguities are stored in metres in the graph. LAMBDA requires
+        // cycles, so scale the full mean and covariance only once.
+        cached_floating.resize(eligible.size());
+        cached_covariance.resize(eligible.size(), eligible.size());
+        for (size_t row = 0; row < eligible.size(); ++row)
+        {
+          cached_floating[row] =
+              p_assign->isamCurrentEstimate.at<gtsam::Vector1>(
+                  eligible[row].state->key)[0] /
+              eligible[row].state->wavelength;
+          for (size_t column = 0; column < eligible.size(); ++column)
+            cached_covariance(row, column) =
+                joint.at(eligible[row].state->key,
+                         eligible[column].state->key)(0, 0) /
+                (eligible[row].state->wavelength *
+                 eligible[column].state->wavelength);
+        }
+      }
+
       Eigen::VectorXd floating(eligible.size());
       Eigen::MatrixXd covariance(eligible.size(), eligible.size());
+      for (size_t row = 0; row < eligible.size(); ++row)
+      {
+        floating[row] = cached_floating[covariance_indices[row]];
+        for (size_t column = 0; column < eligible.size(); ++column)
+          covariance(row, column) = cached_covariance(
+              covariance_indices[row], covariance_indices[column]);
+      }
       size_t worst_index = 0;
       double worst_std = -1.0;
       for (size_t row = 0; row < eligible.size(); ++row)
       {
-        floating[row] =
-            p_assign->isamCurrentEstimate.at<gtsam::Vector1>(eligible[row].state->key)[0] /
-            eligible[row].state->wavelength;
-        for (size_t column = 0; column < eligible.size(); ++column)
-          covariance(row, column) =
-              joint.at(eligible[row].state->key,
-                       eligible[column].state->key)(0, 0) /
-              (eligible[row].state->wavelength *
-               eligible[column].state->wavelength);
         const double standard_deviation =
             covariance(row, row) > 0.0
                 ? std::sqrt(covariance(row, row))
@@ -2292,6 +2353,7 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
               << " subset_before=" << eligible.size());
         rtk_fix_status = "FLOAT_REJECTED_PRECISION";
         eligible.erase(eligible.begin() + worst_index);
+        covariance_indices.erase(covariance_indices.begin() + worst_index);
         continue;
       }
 
@@ -2306,6 +2368,7 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
                                  eligible[worst_index].state->key));
         rtk_fix_status = "FLOAT_REJECTED_SOLVER";
         eligible.erase(eligible.begin() + worst_index);
+        covariance_indices.erase(covariance_indices.begin() + worst_index);
         continue;
       }
 
@@ -2326,6 +2389,7 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
                      eligible[worst_index].state->key));
         rtk_fix_status = "FLOAT_REJECTED_RATIO";
         eligible.erase(eligible.begin() + worst_index);
+        covariance_indices.erase(covariance_indices.begin() + worst_index);
         continue;
       }
 
@@ -2357,10 +2421,15 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
       }
       // Fix-and-hold: commit integer priors and immediately recalculate the
       // navigation estimate before Evaluate() exports it.
-      p_assign->isam.update(p_assign->gtSAMgraph, gtsam::Values());
+      gtsam::FixedLagSmoother::KeyTimestampMap fixed_timestamps;
+      fixed_timestamps[E(0)] = current_smoother_timestamp_;
+      fixed_timestamps[P(0)] = current_smoother_timestamp_;
+      for (const EligibleAmbiguity &ambiguity : eligible)
+        fixed_timestamps[ambiguity.state->key] = current_smoother_timestamp_;
+      p_assign->smoother->update(p_assign->gtSAMgraph, gtsam::Values(),
+                                 fixed_timestamps);
       p_assign->gtSAMgraph.resize(0);
-      p_assign->isam.update();
-      p_assign->isamCurrentEstimate = p_assign->isam.calculateEstimate();
+      p_assign->isamCurrentEstimate = p_assign->smoother->calculateEstimate();
       integer_solution_available = true;
       ++rtk_fix_successes;
       rtk_fixed_ambiguity_count += eligible.size();
