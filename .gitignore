@@ -4,3 +4,4 @@ Dataset/**
 .vscode/
 tools/__pycache__/**
 Log/**
+paper/**
