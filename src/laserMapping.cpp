@@ -338,7 +338,8 @@ void writeStateEstimate(double timestamp, const state_output &state,
                << ',' << rtk_satellites
                << ',' << static_cast<int>(ecef_valid)
                << ',' << static_cast<int>(gnss_updated)
-               << ',' << (gnss ? gnss->rtk_fix_status : "DISABLED")
+               << ',' << (gnss ? gnss->rtk_solution_type : "STANDARD")
+               << ',' << (gnss ? gnss->ambiguity_fix_status : "DISABLED")
                << ',' << (gnss ? gnss->last_lambda_ratio : 0.0)
                << ',' << (gnss ? gnss->rtk_float_ambiguity_count : 0)
                << ',' << (gnss ? gnss->rtk_fixed_ambiguity_count : 0)

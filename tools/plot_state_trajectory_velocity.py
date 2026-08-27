@@ -786,19 +786,26 @@ def main() -> None:
         estimate_gpst_timestamp = (
             timestamp_ecef + LIDAR_TO_GPST_OFFSET_SECONDS
         )
-        if "rtk_fix_status" in available_columns:
+        if "rtk_solution_type" in available_columns:
+            estimate_rtk_status = np.asarray(
+                data["rtk_solution_type"], dtype=str
+            )[ecef_mask]
+            estimate_fixed_mask = (
+                np.char.upper(estimate_rtk_status) == "FIXED"
+            )
+        elif "rtk_fix_status" in available_columns:
+            # Backward compatibility with logs produced before solution type
+            # and ambiguity diagnostics were split into separate columns.
             estimate_rtk_status = np.asarray(
                 data["rtk_fix_status"], dtype=str
             )[ecef_mask]
-            # FIXED and FIXED_HOLD are both estimator-fixed solutions. Do not
-            # infer this flag from the receiver PVT carrier solution.
             estimate_fixed_mask = np.char.startswith(
                 np.char.upper(estimate_rtk_status), "FIXED"
             )
         else:
             estimate_fixed_mask = np.zeros(timestamp_ecef.size, dtype=bool)
             print(
-                "Warning: state CSV has no rtk_fix_status; estimator fixed "
+                "Warning: state CSV has no rtk_solution_type/rtk_fix_status; estimator fixed "
                 "epochs cannot be marked"
             )
         anchor_columns = tuple(f"anchor_e0_{axis}_m" for axis in "xyz")

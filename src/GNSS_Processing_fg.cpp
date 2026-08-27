@@ -256,7 +256,8 @@ void GNSSProcess::Reset()
   rtk_fix_successes = 0;
   rtk_float_ambiguity_count = 0;
   rtk_fixed_ambiguity_count = 0;
-  rtk_fix_status = "NOT_ATTEMPTED";
+  rtk_solution_type = "STANDARD";
+  ambiguity_fix_status = "NOT_ATTEMPTED";
   rtk_carrier_candidates_epoch = 0;
   rtk_carrier_accepted_epoch = 0;
   rtk_carrier_prefit_rejected_epoch = 0;
@@ -630,7 +631,7 @@ bool GNSSProcess::GNSSLIAlign()
       p_assign->latest_gnss_iono_params);
   const double initialization_time =
       time2sec(gnss_meas_buf[wind_size][0]->time);
-  if (p_assign->pvt_is_gt)
+  if (p_assign->pvt_is_gt && use_pvt_initial_position)
   {
     const double pvt_age = std::abs(latest_rtk_pvt_time - initialization_time);
     if (!latest_rtk_pvt_valid || !latest_rtk_pvt_ecef.allFinite() ||
@@ -663,7 +664,7 @@ bool GNSSProcess::GNSSLIAlign()
   anc_local.setZero();
   yaw_enu_local = 0.0;
   para_rcv_ddt[0] = 0.0;
-  if (p_assign->pvt_is_gt)
+  if (p_assign->pvt_is_gt && use_pvt_initial_position)
   {
     // The PVT position is the antenna position at the current initialization
     // epoch. Convert it to the graph's local-origin anchor rather than setting
@@ -870,6 +871,14 @@ bool GNSSProcess::Evaluate(state_output &state)
     // state returned from this same epoch.
     if (rtk_dd_added_this_epoch_)
       attemptIntegerAmbiguityResolution(time_current);
+    else
+    {
+      // A cumulative factor count must not turn an epoch with no accepted
+      // carrier observation into an RTK float/fixed solution.
+      rtk_solution_type = "STANDARD";
+      ambiguity_fix_status = use_dd_carrier_phase
+          ? "NO_CURRENT_DD" : "DD_CARRIER_DISABLED";
+    }
     // auto ekfPosNoise = p_assign->isam.marginalCovariance(A(frame_num-1));
     // odo_weight = 60 / (ekfPosNoise(0,0) + ekfPosNoise(1,1) + ekfPosNoise(2,2));
   }
@@ -1990,14 +1999,14 @@ void GNSSProcess::addDoubleDifferenceFactors(
 
 bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
 {
-  if (!enable_integer_fixing || !use_dd_carrier_phase || ambiguities_.empty())
+  if (!use_dd_carrier_phase || ambiguities_.empty())
   {
     integer_solution_available = false;
     rtk_float_ambiguity_count = 0;
     rtk_fixed_ambiguity_count = 0;
-    rtk_fix_status = !enable_integer_fixing ? "DISABLED" :
-                     !use_dd_carrier_phase ? "DD_CARRIER_DISABLED" :
-                     "NO_AMBIGUITIES";
+    ambiguity_fix_status = !use_dd_carrier_phase
+        ? "DD_CARRIER_DISABLED" : "NO_AMBIGUITIES";
+    updateRtkSolutionType();
     return false;
   }
 
@@ -2033,6 +2042,13 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
   }
   rtk_float_ambiguity_count = active_float;
   rtk_fixed_ambiguity_count = active_fixed;
+
+  if (!enable_integer_fixing)
+  {
+    ambiguity_fix_status = "INTEGER_FIXING_DISABLED";
+    updateRtkSolutionType();
+    return false;
+  }
 
   // Stage 1: resolve N_primary-N_secondary from the joint covariance of the
   // raw ambiguity states. No lane observation is added, so the carrier data
@@ -2212,13 +2228,14 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
   const size_t minimum = static_cast<size_t>(std::max(2, lambda_min_ambiguities));
   if (eligible.size() < minimum)
   {
-    rtk_fix_status = waiting_for_lock > 0 ? "FLOAT_WAITING_FOR_LOCK" :
-                     integer_solution_available ? "FIXED_HOLD" :
-                     "FLOAT_TOO_FEW_ELIGIBLE";
+    ambiguity_fix_status = waiting_for_lock > 0 ? "WAITING_FOR_LOCK" :
+                           integer_solution_available ? "FIXED_HOLD" :
+                           "TOO_FEW_ELIGIBLE";
+    updateRtkSolutionType();
     if (rtk_debug && isRtkDiagnosticEpoch(rtk_synchronized_epochs,
                                           rtk_debug_epoch_interval))
       ROS_INFO_STREAM(
-          "[RTK-FLOAT] status=" << rtk_fix_status
+          "[RTK-FLOAT] status=" << ambiguity_fix_status
           << " active_float=" << active_float
           << " active_fixed=" << active_fixed
           << " waiting_for_lock=" << waiting_for_lock
@@ -2231,7 +2248,8 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
   const bool verbose_attempt =
       rtk_debug && isRtkDiagnosticEpoch(rtk_fix_attempts,
                                         rtk_debug_epoch_interval);
-  rtk_fix_status = "FLOAT_LAMBDA_TESTING";
+  ambiguity_fix_status = "LAMBDA_TESTING";
+  updateRtkSolutionType();
   if (verbose_attempt)
     ROS_INFO_STREAM("[RTK-LAMBDA] attempt=" << rtk_fix_attempts
                     << " eligible=" << eligible.size()
@@ -2351,7 +2369,7 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
               << " std_cycles=" << worst_std
               << " limit=" << lambda_max_std_cycles
               << " subset_before=" << eligible.size());
-        rtk_fix_status = "FLOAT_REJECTED_PRECISION";
+        ambiguity_fix_status = "REJECTED_PRECISION";
         eligible.erase(eligible.begin() + worst_index);
         covariance_indices.erase(covariance_indices.begin() + worst_index);
         continue;
@@ -2366,7 +2384,7 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
                           << eligible.size() << "; removing weakest key="
                           << gtsam::DefaultKeyFormatter(
                                  eligible[worst_index].state->key));
-        rtk_fix_status = "FLOAT_REJECTED_SOLVER";
+        ambiguity_fix_status = "REJECTED_SOLVER";
         eligible.erase(eligible.begin() + worst_index);
         covariance_indices.erase(covariance_indices.begin() + worst_index);
         continue;
@@ -2387,7 +2405,7 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
               << "; removing weakest key="
               << gtsam::DefaultKeyFormatter(
                      eligible[worst_index].state->key));
-        rtk_fix_status = "FLOAT_REJECTED_RATIO";
+        ambiguity_fix_status = "REJECTED_RATIO";
         eligible.erase(eligible.begin() + worst_index);
         covariance_indices.erase(covariance_indices.begin() + worst_index);
         continue;
@@ -2435,7 +2453,8 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
       rtk_fixed_ambiguity_count += eligible.size();
       rtk_float_ambiguity_count -= std::min(rtk_float_ambiguity_count,
                                             eligible.size());
-      rtk_fix_status = "FIXED";
+      ambiguity_fix_status = "FIX_SUCCESS";
+      updateRtkSolutionType();
       ROS_INFO_STREAM("[RTK-LAMBDA] FIX SUCCESS attempt=" << rtk_fix_attempts
                       << " fixed=" << eligible.size()
                       << " ratio=" << last_lambda_ratio
@@ -2449,17 +2468,37 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
       ROS_WARN_STREAM_THROTTLE(
           5.0, "[RTK-LAMBDA] covariance unavailable; FLOAT retained: "
                    << exception.what());
-      rtk_fix_status = "FLOAT_COVARIANCE_UNAVAILABLE";
+      ambiguity_fix_status = "COVARIANCE_UNAVAILABLE";
+      updateRtkSolutionType();
       return false;
     }
   }
   if (verbose_attempt)
-    ROS_WARN_STREAM("[RTK-LAMBDA] NO FIX: status=" << rtk_fix_status
+    ROS_WARN_STREAM("[RTK-LAMBDA] NO FIX: status=" << ambiguity_fix_status
                     << " attempt=" << rtk_fix_attempts
                     << " last_ratio=" << last_lambda_ratio
                     << " active_float=" << rtk_float_ambiguity_count
                     << " active_fixed=" << rtk_fixed_ambiguity_count);
   return false;
+}
+
+void GNSSProcess::updateRtkSolutionType()
+{
+  const bool has_current_float_solution =
+      use_dd_carrier_phase && rtk_dd_added_this_epoch_ &&
+      (rtk_float_ambiguity_count + rtk_fixed_ambiguity_count > 0);
+  // FIXED_HOLD remains a fixed carrier solution because a previously
+  // accepted integer constraint is still active in the graph.
+  const bool has_active_integer_constraint =
+      has_current_float_solution && integer_solution_available &&
+      rtk_fixed_ambiguity_count > 0;
+
+  if (!has_current_float_solution)
+    rtk_solution_type = "STANDARD";
+  else if (has_active_integer_constraint)
+    rtk_solution_type = "FIXED";
+  else
+    rtk_solution_type = "FLOAT";
 }
 
 bool GNSSProcess::AddFactor(gtsam::Rot3 rel_rot, gtsam::Point3 rel_pos, gtsam::Vector3 rel_vel, Eigen::Vector3d state_gravity, double delta_t, double time_current,

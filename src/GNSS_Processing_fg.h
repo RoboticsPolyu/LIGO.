@@ -255,6 +255,8 @@ class GNSSProcess
   double lambda_ratio_threshold = 3.0;
   double lambda_max_std_cycles = 0.25;
   double fixed_ambiguity_sigma_cycles = 0.001;
+  /// Use synchronized receiver PVT to seed the initial ECEF anchor.
+  bool use_pvt_initial_position = true;
   bool integer_solution_available = false;
   double last_lambda_ratio = 0.0;
   size_t rtk_synchronized_epochs = 0;
@@ -291,7 +293,10 @@ class GNSSProcess
   size_t rtk_fix_successes = 0;
   size_t rtk_float_ambiguity_count = 0;
   size_t rtk_fixed_ambiguity_count = 0;
-  std::string rtk_fix_status = "NOT_ATTEMPTED";
+  /// Public carrier-position solution class, independent of LAMBDA diagnostics.
+  std::string rtk_solution_type = "STANDARD";
+  /// Detailed ambiguity-resolution state for debugging and tuning.
+  std::string ambiguity_fix_status = "NOT_ATTEMPTED";
   Eigen::Matrix<double, 24, 24> sqrt_lidar;
   double odo_weight1 = 1.0;
   double odo_weight2 = 1.0;
@@ -328,6 +333,8 @@ class GNSSProcess
                                     std::vector<size_t> &factor_ids);
     /// Resolve eligible float ambiguities and re-optimize after an accepted fix.
     bool attemptIntegerAmbiguityResolution(double timestamp);
+    /// Classify the current epoch as STANDARD, FLOAT, or FIXED.
+    void updateRtkSolutionType();
 
     /// State belonging to one continuous reference/subject/frequency ambiguity arc.
     struct AmbiguityState

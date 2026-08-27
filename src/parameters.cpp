@@ -342,6 +342,8 @@ void readParameters(ros::NodeHandle &nh)
         nh.param<bool>("gnss/ephem_from_rinex",p_gnss->p_assign->ephem_from_rinex, false);
         nh.param<bool>("gnss/obs_from_rinex",p_gnss->p_assign->obs_from_rinex, false);
         nh.param<bool>("gnss/pvt_is_gt",p_gnss->p_assign->pvt_is_gt, false);
+        nh.param<bool>("gnss/use_pvt_initial_position",
+                       p_gnss->use_pvt_initial_position, true);
         nh.param<int>("gnss/window_size",p_gnss->wind_size, 2);
         if (p_gnss->wind_size < 2 ||
             p_gnss->wind_size > GNSS_ALIGNMENT_WINDOW_MAX)
@@ -423,7 +425,8 @@ void open_file()
             "lidar_imu_t_x_m,lidar_imu_t_y_m,lidar_imu_t_z_m,"
             "lidar_imu_q_w,lidar_imu_q_x,lidar_imu_q_y,lidar_imu_q_z,"
             "input_satellites,valid_satellites,rtk_candidate_satellites,"
-            "gnss_initialized,gnss_updated,rtk_fix_status,lambda_ratio,"
+            "gnss_initialized,gnss_updated,rtk_solution_type,"
+            "ambiguity_fix_status,lambda_ratio,"
             "float_ambiguities,fixed_ambiguities,dd_factors_total,"
             "dd_carrier_candidates_epoch,dd_carrier_accepted_epoch,"
             "dd_carrier_prefit_rejected_epoch,dd_carrier_health_rejected_epoch,"

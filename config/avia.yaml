@@ -45,7 +45,8 @@ gnss:
     ephem_from_rinex: false            # true: read ephem from rinex. false: get ephem from rosbag
     ephem_file_name: " "
     obs_from_rinex: false              # true: read gnss obs (e.g., pseudo range, doppler, carrier-phase) from rinex. false: get obs from rosbag
-    pvt_is_gt: true            # true: the rtk (ground truth) is solved online and saved in /ublox_driver/receiver_pvt topic. false: read rtk from local file  
+    pvt_is_gt: true            # use receiver PVT as the evaluation reference and log it separately
+    use_pvt_initial_position: true  # true: initialize ECEF anchor from synchronized receiver PVT
     gt_file_name: " "
     gt_file_type: 1                    # 1: livox, 2: urban, 3: m2dgr
     outlier_rejection: true            # true: use robust function for gnss factors
@@ -57,8 +58,8 @@ gnss:
     use_secondary: true                # GPS L2, Galileo E5b, BeiDou B2
     use_l5: true                       # add GPS L5/Galileo E5a/BeiDou B2a carrier DD factors
     # HKSC RINEX for 2025-03-17, covering this bag's GPST near 112325 s.
-    # base_station_file: "2026-Aug-02_200510" # 2025-03-17-15-11-46.bag
-    base_station_file: "2025-03-21-08" # 2025-03-21-16-36-43.bag
+    base_station_file: "2026-Aug-02_200510" # 2025-03-17-15-11-46.bag
+    # base_station_file: "2025-03-21-08" # 2025-03-21-16-36-43.bag
     base_epoch_tolerance: 0.05
     # Base RINEX is 1 Hz; keep this independent of 10 Hz rover GNSS period.
     rtk_ambiguity_gap_tolerance: 5
@@ -165,8 +166,8 @@ gnss:
     gnss_iono_default_parameters: [0.1118E-07,  0.2235E-07, -0.4172E-06,  0.6557E-06, 0.1249E+06, -0.4424E+06,  0.1507E+07, -0.2621E+06]
     gnss_extrinsic_T: [0.011, 0.03155, 0.02365] # h360 [-0.39765, 0.13204, 0.0284] # m300 [0.0055, 0.03626, 0.02212] #m360 
     gnss_extrinsic_R: [ 1, 0, 0,
-                    0, 1, 0,
-                    0, 0, 1 ]            # extrinsics of the GNSS receiver to IMU represented in IMU frame
+                                0, 1, 0,
+                                0, 0, 1 ]            # extrinsics of the GNSS receiver to IMU represented in IMU frame
 
 odometry: 
     publish_odometry_without_downsample: false # true: publish odometry results in local world frame at point sampling frequency
