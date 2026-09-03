@@ -99,6 +99,14 @@ def parse_args() -> argparse.Namespace:
         help="last CSV data-row index boundary, exclusive (default: end of file)",
     )
     parser.add_argument("--dpi", type=int, default=160, help="saved image DPI (default: 160)")
+    parser.add_argument(
+        "--lambda-success-threshold", type=float, default=0.999,
+        help="success-bound threshold drawn on the LAMBDA plot (default: 0.999)",
+    )
+    parser.add_argument(
+        "--lambda-ratio-threshold", type=float, default=3.0,
+        help="ratio threshold drawn on the LAMBDA plot (default: 3.0)",
+    )
     return parser.parse_args()
 
 
@@ -334,16 +342,20 @@ def plot_trajectory_2d(
     title: str,
     labels: Tuple[str, str],
     reference: np.ndarray = None,
-    use_x_as_horizontal: bool = True,  # New parameter
+    use_x_as_horizontal: bool = True,
+    component_indices: Tuple[int, int] = None,
 ) -> None:
-    """Plot trajectory with selectable horizontal axis.
+    """Plot an arbitrary two-component projection of a 3-D trajectory.
 
     Args:
-        use_x_as_horizontal: If True, x is horizontal; if False, y is horizontal
+        component_indices: Columns used as horizontal and vertical coordinates.
+            When omitted, retain the legacy x-y/y-x selection behavior.
     """
-    # Select indices based on parameter
-    h_idx = 0 if use_x_as_horizontal else 1  # horizontal axis index
-    v_idx = 1 if use_x_as_horizontal else 0  # vertical axis index
+    if component_indices is None:
+        h_idx = 0 if use_x_as_horizontal else 1
+        v_idx = 1 if use_x_as_horizontal else 0
+    else:
+        h_idx, v_idx = component_indices
 
     # Plot using selected indices
     if reference is not None:
@@ -358,13 +370,8 @@ def plot_trajectory_2d(
     axis.scatter(points[-1, h_idx], points[-1, v_idx], color="tab:red",
                  s=42, label="end", zorder=3)
 
-    # Set labels based on selection
-    if use_x_as_horizontal:
-        axis.set_xlabel(labels[0])  # x label
-        axis.set_ylabel(labels[1])  # y label
-    else:
-        axis.set_xlabel(labels[1])  # y as horizontal
-        axis.set_ylabel(labels[0])  # x as vertical
+    axis.set_xlabel(labels[0])
+    axis.set_ylabel(labels[1])
 
     axis.set_title(title)
     axis.set_aspect("equal", adjustable="datalim")
@@ -723,6 +730,7 @@ def main() -> None:
         "ecef_vel_x_mps", "ecef_vel_y_mps", "ecef_vel_z_mps",
     )
     require_columns(data.dtype.names, required)
+    available_columns = set(data.dtype.names or ())
 
     timestamp = np.asarray(data["timestamp_lidar_s"], dtype=float)
     local_position = xyz(data, "local_pos", "m")
@@ -748,8 +756,17 @@ def main() -> None:
     local_trajectory_axis = trajectory_3d_figure.add_subplot(1, 2, 1, projection="3d")
     ecef_trajectory_axis = trajectory_3d_figure.add_subplot(1, 2, 2, projection="3d")
 
-    trajectory_2d_figure, (local_trajectory_2d_axis, ecef_trajectory_2d_axis) = (
-        plt.subplots(1, 2, figsize=(15, 7), constrained_layout=True)
+    trajectory_xy_figure, (local_trajectory_2d_axis,
+                           ecef_trajectory_2d_axis) = plt.subplots(
+        1, 2, figsize=(15, 7), constrained_layout=True
+    )
+    trajectory_yz_figure, (local_trajectory_yz_axis,
+                           ecef_trajectory_yz_axis) = plt.subplots(
+        1, 2, figsize=(15, 7), constrained_layout=True
+    )
+    trajectory_zx_figure, (local_trajectory_xz_axis,
+                           ecef_trajectory_xz_axis) = plt.subplots(
+        1, 2, figsize=(15, 7), constrained_layout=True
     )
     velocity_figure, (local_velocity_axis, ecef_velocity_axis) = plt.subplots(
         1, 2, figsize=(15, 7), constrained_layout=True
@@ -761,6 +778,7 @@ def main() -> None:
     pvt_error_figure = None
     pvt_solution_figure = None
     dd_efficiency_figure = None
+    lambda_success_figure = None
 
     plot_trajectory(
         local_trajectory_axis,
@@ -774,7 +792,23 @@ def main() -> None:
         "Local-frame trajectory (x-y)",
         ("local x [m]", "local y [m]"),
         reference=None,
-        use_x_as_horizontal=False,
+        component_indices=(0, 1),
+    )
+    plot_trajectory_2d(
+        local_trajectory_xz_axis,
+        local_position,
+        "Local-frame trajectory (x-z)",
+        ("local x [m]", "local z [m]"),
+        reference=None,
+        component_indices=(0, 2),
+    )
+    plot_trajectory_2d(
+        local_trajectory_yz_axis,
+        local_position,
+        "Local-frame trajectory (y-z)",
+        ("local y [m]", "local z [m]"),
+        reference=None,
+        component_indices=(1, 2),
     )
     plot_velocity(local_velocity_axis, elapsed_local, local_velocity, "Local-frame velocity")
 
@@ -782,7 +816,6 @@ def main() -> None:
         ecef_position = ecef_position_all[ecef_mask]
         ecef_velocity = ecef_velocity_all[ecef_mask]
         timestamp_ecef = timestamp[ecef_mask]
-        available_columns = set(data.dtype.names or ())
         estimate_gpst_timestamp = (
             timestamp_ecef + LIDAR_TO_GPST_OFFSET_SECONDS
         )
@@ -1069,7 +1102,38 @@ def main() -> None:
             f"{prefix} trajectory from ECEF (x-y)",
             (f"{prefix} x [m]", f"{prefix} y [m]"),
             plotted_gt,
+            component_indices=(0, 1),
         )
+        plot_trajectory_2d(
+            ecef_trajectory_xz_axis,
+            plotted_ecef,
+            f"{prefix} trajectory from ECEF (x-z)",
+            (f"{prefix} x [m]", f"{prefix} z [m]"),
+            plotted_gt,
+            component_indices=(0, 2),
+        )
+        plot_trajectory_2d(
+            ecef_trajectory_yz_axis,
+            plotted_ecef,
+            f"{prefix} trajectory from ECEF (y-z)",
+            (f"{prefix} y [m]", f"{prefix} z [m]"),
+            plotted_gt,
+            component_indices=(1, 2),
+        )
+
+        if plotted_rtk_pvt is not None:
+            ecef_trajectory_xz_axis.plot(
+                plotted_rtk_pvt[:, 0], plotted_rtk_pvt[:, 2],
+                color="#7A5195", linewidth=0.95, alpha=0.85,
+                label="RTK-PVT",
+            )
+            ecef_trajectory_yz_axis.plot(
+                plotted_rtk_pvt[:, 1], plotted_rtk_pvt[:, 2],
+                color="#7A5195", linewidth=0.95, alpha=0.85,
+                label="RTK-PVT",
+            )
+            ecef_trajectory_xz_axis.legend(loc="best")
+            ecef_trajectory_yz_axis.legend(loc="best")
 
         plot_velocity(
             ecef_velocity_axis,
@@ -1094,6 +1158,15 @@ def main() -> None:
             0.5, 0.5, "No rows have ecef_valid=1", ha="center", va="center",
             transform=ecef_trajectory_2d_axis.transAxes,
         )
+        for axis, projection in (
+            (ecef_trajectory_xz_axis, "x-z"),
+            (ecef_trajectory_yz_axis, "y-z"),
+        ):
+            axis.set_title(f"ECEF trajectory ({projection}) unavailable")
+            axis.text(
+                0.5, 0.5, "no valid ECEF samples", ha="center", va="center",
+                transform=axis.transAxes,
+            )
 
     anchor_columns = tuple(f"anchor_e0_{axis}_m" for axis in "xyz")
     alignment_columns = tuple(
@@ -1173,9 +1246,62 @@ def main() -> None:
             dd_rate_axis.grid(True, alpha=0.3)
             dd_rate_axis.legend(loc="best")
 
+    success_columns = (
+        "lambda_gaussian_success_lb", "lambda_cn_success_lb",
+        "lambda_ratio",
+    )
+    if set(success_columns).issubset(available_columns):
+        success_values = np.column_stack(
+            [data[name] for name in success_columns]
+        ).astype(float)
+        success_mask = np.isfinite(timestamp) & np.all(
+            np.isfinite(success_values), axis=1
+        )
+        if np.any(success_mask):
+            success_time = timestamp[success_mask] - timestamp[success_mask][0]
+            success = success_values[success_mask]
+            lambda_success_figure, (probability_axis, ratio_axis) = plt.subplots(
+                2, 1, figsize=(13, 8), constrained_layout=True, sharex=True
+            )
+            probability_axis.plot(
+                success_time, success[:, 0], color="#0072B2", linewidth=1.0,
+                label="Gaussian ILS lower bound",
+            )
+            probability_axis.plot(
+                success_time, success[:, 1], color="#D55E00", linewidth=1.0,
+                label="CN ILS lower bound",
+            )
+            probability_axis.axhline(
+                args.lambda_success_threshold, color="#333333", linestyle="--",
+                linewidth=0.8,
+                label=f"acceptance threshold ({args.lambda_success_threshold:g})",
+            )
+            probability_axis.set_ylim(-0.02, 1.02)
+            probability_axis.set_ylabel("success-rate lower bound")
+            probability_axis.set_title("LAMBDA integer success-rate bounds")
+            probability_axis.grid(True, alpha=0.3)
+            probability_axis.legend(loc="best")
+
+            ratio_axis.plot(
+                success_time, success[:, 2], color="#009E73", linewidth=0.9,
+                label="LAMBDA ratio",
+            )
+            ratio_axis.axhline(
+                args.lambda_ratio_threshold, color="#333333", linestyle="--",
+                linewidth=0.8,
+                label=f"ratio threshold ({args.lambda_ratio_threshold:g})",
+            )
+            ratio_axis.set_xlabel("elapsed LiDAR time [s]")
+            ratio_axis.set_ylabel("second / best squared norm")
+            ratio_axis.set_title("Integer validation ratio")
+            ratio_axis.grid(True, alpha=0.3)
+            ratio_axis.legend(loc="best")
+
     figures = [
         (trajectory_3d_figure, "3d_trajectories", "3D trajectories"),
-        (trajectory_2d_figure, "2d_trajectories", "2D trajectories"),
+        (trajectory_xy_figure, "trajectory_xy", "XY trajectories"),
+        (trajectory_yz_figure, "trajectory_yz", "YZ trajectories"),
+        (trajectory_zx_figure, "trajectory_zx", "ZX trajectories"),
         (velocity_figure, "velocities", "Velocities"),
         (alignment_figure, "alignment", "ECEF anchor and alignment"),
     ]
@@ -1187,6 +1313,8 @@ def main() -> None:
         figures.append((pvt_solution_figure, "pvt_solution", "RTK-PVT solution status"))
     if dd_efficiency_figure is not None:
         figures.append((dd_efficiency_figure, "dd_efficiency", "DD carrier efficiency"))
+    if lambda_success_figure is not None:
+        figures.append((lambda_success_figure, "lambda_success", "LAMBDA success bounds"))
     for figure, _, title in figures:
         figure.suptitle(f"LIGO {title} — {args.input.name}", fontsize=14)
     if args.output:

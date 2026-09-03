@@ -16,6 +16,8 @@ struct LambdaResult
   bool valid = false;
   Eigen::MatrixXd candidates;
   Eigen::VectorXd squared_norms;
+  /// Conditional ambiguity variances after the integer decorrelation [cycle^2].
+  Eigen::VectorXd decorrelated_conditional_variances;
   std::string error;
 };
 
@@ -34,6 +36,23 @@ class LambdaAmbiguityResolver
   static LambdaResult solve(const Eigen::VectorXd &float_ambiguities,
                             const Eigen::MatrixXd &covariance,
                             int candidate_count = 2);
+
+  /** Integer-bootstrap success rate for a Gaussian scale multiplier.
+   * This is a rigorous lower bound on the ILS success rate.  The input is the
+   * decorrelated conditional-variance diagonal D, in cycle^2.
+   */
+  static double bootstrapSuccessRate(
+      const Eigen::VectorXd &conditional_variances,
+      double variance_scale = 1.0);
+
+  /** Contaminated-normal ILS success-rate lower bound.
+   * s=1 with probability (1-epsilon), and s=c with probability epsilon.
+   */
+  static double contaminatedNormalSuccessLowerBound(
+      const Eigen::VectorXd &conditional_variances,
+      double contamination_probability, double contamination_variance_scale,
+      double *clean_component = nullptr,
+      double *contaminated_component = nullptr);
 
  private:
   /** Factor Q as L^T diag(D) L, where L is unit lower triangular. */

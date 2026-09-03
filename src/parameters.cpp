@@ -218,6 +218,8 @@ void readParameters(ros::NodeHandle &nh)
                        p_gnss->use_dd_pseudorange, false);
         nh.param<bool>("gnss/use_dd_carrier_phase",
                        p_gnss->use_dd_carrier_phase, false);
+        nh.param<bool>("gnss/init_use_dd_carrier_phase",
+                       p_gnss->init_use_dd_carrier_phase, false);
         nh.param<bool>("gnss/use_secondary", p_gnss->use_secondary, true);
         nh.param<bool>("gnss/use_l5", p_gnss->use_l5, true);
         nh.param<bool>("gnss/enable_geometry_free_slip",
@@ -265,6 +267,14 @@ void readParameters(ros::NodeHandle &nh)
         nh.param<int>("gnss/lambda_min_lock_epochs", p_gnss->lambda_min_lock_epochs, 10);
         nh.param<double>("gnss/lambda_ratio_threshold", p_gnss->lambda_ratio_threshold, 3.0);
         nh.param<double>("gnss/lambda_max_std_cycles", p_gnss->lambda_max_std_cycles, 0.25);
+        nh.param<bool>("gnss/lambda_enable_cn_success_bound",
+                       p_gnss->lambda_enable_cn_success_bound, true);
+        nh.param<double>("gnss/lambda_cn_contamination_probability",
+                         p_gnss->lambda_cn_contamination_probability, 0.02);
+        nh.param<double>("gnss/lambda_cn_variance_scale",
+                         p_gnss->lambda_cn_variance_scale, 25.0);
+        nh.param<double>("gnss/lambda_min_success_lower_bound",
+                         p_gnss->lambda_min_success_lower_bound, 0.999);
         nh.param<double>("gnss/fixed_ambiguity_sigma_cycles", p_gnss->fixed_ambiguity_sigma_cycles, 0.001);
         nh.param<bool>("gnss/rtk_debug", p_gnss->rtk_debug, true);
         nh.param<int>("gnss/rtk_debug_epoch_interval", p_gnss->rtk_debug_epoch_interval, 10);
@@ -286,7 +296,8 @@ void readParameters(ros::NodeHandle &nh)
                          p_gnss->rtk_satellite_obstruction_min_range, 2.0);
         std::string base_station_file;
         nh.param<string>("gnss/base_station_file", base_station_file, "2026-Aug-02_001813");
-        if (p_gnss->use_dd_pseudorange || p_gnss->use_dd_carrier_phase)
+        if (p_gnss->use_dd_pseudorange || p_gnss->use_dd_carrier_phase ||
+            p_gnss->init_use_dd_carrier_phase)
         {
             p_gnss->loadBaseStationFile(LOCAL_FILE_DIR(base_station_file));
         }
@@ -361,6 +372,46 @@ void readParameters(ros::NodeHandle &nh)
                          p_gnss->alignment_yaw_prior_deg, 5.0);
         nh.param<double>("gnss/alignment_anchor_prior_m",
                          p_gnss->alignment_anchor_prior_m, 5.0);
+        nh.param<bool>("gnss/robust_initialization",
+                       p_gnss->robust_initialization, true);
+        nh.param<double>("gnss/init_dd_sigma_floor_m",
+                         p_gnss->init_dd_sigma_floor_m, 0.01);
+        nh.param<double>("gnss/init_dd_ambiguity_prior_sigma_m",
+                         p_gnss->init_dd_ambiguity_prior_sigma_m, 100.0);
+        nh.param<double>("gnss/init_min_horizontal_displacement_m",
+                         p_gnss->init_min_horizontal_displacement_m, 5.0);
+        nh.param<double>("gnss/init_min_horizontal_speed_mps",
+                         p_gnss->init_min_horizontal_speed_mps, 0.5);
+        nh.param<int>("gnss/init_min_moving_epochs",
+                      p_gnss->init_min_moving_epochs, 20);
+        nh.param<int>("gnss/init_min_valid_spp_epochs",
+                      p_gnss->init_min_valid_spp_epochs, 20);
+        nh.param<int>("gnss/init_max_iterations",
+                      p_gnss->init_max_iterations, 20);
+        nh.param<double>("gnss/init_pseudorange_sigma_m",
+                         p_gnss->init_pseudorange_sigma_m, 3.0);
+        nh.param<double>("gnss/init_doppler_sigma_mps",
+                         p_gnss->init_doppler_sigma_mps, 0.5);
+        nh.param<double>("gnss/init_huber_k",
+                         p_gnss->init_huber_k, 1.5);
+        nh.param<double>("gnss/init_anchor_prior_sigma_m",
+                         p_gnss->init_anchor_prior_sigma_m, 2.0);
+        nh.param<double>("gnss/init_first_roll_pitch_sigma_deg",
+                         p_gnss->init_first_roll_pitch_sigma_deg, 0.2);
+        nh.param<double>("gnss/init_first_yaw_sigma_deg",
+                         p_gnss->init_first_yaw_sigma_deg, 180.0);
+        nh.param<double>("gnss/init_lio_position_sigma_m",
+                         p_gnss->init_lio_position_sigma_m, 0.2);
+        nh.param<double>("gnss/init_lio_velocity_sigma_mps",
+                         p_gnss->init_lio_velocity_sigma_mps, 0.2);
+        nh.param<double>("gnss/init_lio_attitude_sigma_deg",
+                         p_gnss->init_lio_attitude_sigma_deg, 0.5);
+        nh.param<double>("gnss/init_max_anchor_std_m",
+                         p_gnss->init_max_anchor_std_m, 10.0);
+        nh.param<double>("gnss/init_max_rotation_std_deg",
+                         p_gnss->init_max_rotation_std_deg, 10.0);
+        nh.param<double>("gnss/init_max_normalized_rms",
+                         p_gnss->init_max_normalized_rms, 5.0);
         p_gnss->p_assign->initNoises();
         p_gnss->configureFixedLagSmoother();
     }
@@ -426,7 +477,8 @@ void open_file()
             "lidar_imu_q_w,lidar_imu_q_x,lidar_imu_q_y,lidar_imu_q_z,"
             "input_satellites,valid_satellites,rtk_candidate_satellites,"
             "gnss_initialized,gnss_updated,rtk_solution_type,"
-            "ambiguity_fix_status,lambda_ratio,"
+            "ambiguity_fix_status,lambda_ratio,lambda_gaussian_success_lb,"
+            "lambda_cn_success_lb,"
             "float_ambiguities,fixed_ambiguities,dd_factors_total,"
             "dd_carrier_candidates_epoch,dd_carrier_accepted_epoch,"
             "dd_carrier_prefit_rejected_epoch,dd_carrier_health_rejected_epoch,"

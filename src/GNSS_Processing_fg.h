@@ -116,6 +116,9 @@ class GNSSProcess
   {
     return nlos_blocked_satellites_;
   }
+  /// Longest current carrier tracking arc since the latest detected slip.
+  /// Returns a negative value until a satellite has a usable carrier arc.
+  double satelliteSlipFreeTrackingSeconds(uint32_t satellite) const;
   /// Unique satellite counts from the latest rover epoch, before and after
   /// front-end measurement validation. These remain available before the
   /// local/ECEF alignment needed by satellite visualization is initialized.
@@ -154,6 +157,7 @@ class GNSSProcess
   Eigen::Vector3d pos_window[GNSS_ALIGNMENT_WINDOW_MAX+1]; //
   Eigen::Vector3d pos_ecef_window[GNSS_ALIGNMENT_WINDOW_MAX+1]; //
   Eigen::Vector3d vel_window[GNSS_ALIGNMENT_WINDOW_MAX+1]; //
+  Eigen::Vector3d omg_window[GNSS_ALIGNMENT_WINDOW_MAX+1]; //
   Eigen::Vector3d Tex_imu_r;
   std::vector<double> pvt_time;
   std::vector<double> lla_time;
@@ -203,6 +207,27 @@ class GNSSProcess
   double alignment_roll_pitch_prior_deg = 1.0;
   double alignment_yaw_prior_deg = 5.0;
   double alignment_anchor_prior_m = 5.0;
+  bool robust_initialization = true;
+  double init_min_horizontal_displacement_m = 5.0;
+  double init_min_horizontal_speed_mps = 0.5;
+  int init_min_moving_epochs = 20;
+  int init_min_valid_spp_epochs = 20;
+  int init_max_iterations = 20;
+  double init_pseudorange_sigma_m = 3.0;
+  double init_doppler_sigma_mps = 0.5;
+  double init_huber_k = 1.5;
+  double init_anchor_prior_sigma_m = 2.0;
+  double init_first_roll_pitch_sigma_deg = 0.2;
+  double init_first_yaw_sigma_deg = 180.0;
+  double init_lio_position_sigma_m = 0.2;
+  double init_lio_velocity_sigma_mps = 0.2;
+  double init_lio_attitude_sigma_deg = 0.5;
+  double init_max_anchor_std_m = 10.0;
+  double init_max_rotation_std_deg = 10.0;
+  double init_max_normalized_rms = 5.0;
+  bool init_use_dd_carrier_phase = false;
+  double init_dd_sigma_floor_m = 0.01;
+  double init_dd_ambiguity_prior_sigma_m = 100.0;
   
   /// Commit pending factors, enforce the fixed-lag window, and calculate an estimate.
   void runISAM2opt(void);
@@ -254,11 +279,17 @@ class GNSSProcess
   int lambda_min_lock_epochs = 10;
   double lambda_ratio_threshold = 3.0;
   double lambda_max_std_cycles = 0.25;
+  bool lambda_enable_cn_success_bound = true;
+  double lambda_cn_contamination_probability = 0.02;
+  double lambda_cn_variance_scale = 25.0;
+  double lambda_min_success_lower_bound = 0.999;
   double fixed_ambiguity_sigma_cycles = 0.001;
   /// Use synchronized receiver PVT to seed the initial ECEF anchor.
   bool use_pvt_initial_position = true;
   bool integer_solution_available = false;
   double last_lambda_ratio = 0.0;
+  double last_lambda_gaussian_success_lower_bound = 0.0;
+  double last_lambda_cn_success_lower_bound = 0.0;
   size_t rtk_synchronized_epochs = 0;
   size_t rtk_base_epoch_misses = 0;
   size_t rtk_zero_factor_epochs = 0;
@@ -356,10 +387,19 @@ class GNSSProcess
     struct CycleSlipState
     {
       double timestamp = 0.0;
+      double arc_start_timestamp = 0.0;
       double geometry_free_sd_m = 0.0;
       double melbourne_wubbena_sd_cycles = 0.0;
     };
     std::map<uint32_t, CycleSlipState> cycle_slip_states_;
+    struct CarrierTrackingState
+    {
+      double last_timestamp = 0.0;
+      double arc_start_timestamp = 0.0;
+    };
+    // Continuous LLI/GF/MW-clean arcs, keyed by satellite and signal band.
+    std::map<std::pair<uint32_t, uint8_t>, CarrierTrackingState>
+        carrier_tracking_states_;
     struct ProvisionalAmbiguityArc
     {
       double last_timestamp = 0.0;

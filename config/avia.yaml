@@ -46,7 +46,7 @@ gnss:
     ephem_file_name: " "
     obs_from_rinex: false              # true: read gnss obs (e.g., pseudo range, doppler, carrier-phase) from rinex. false: get obs from rosbag
     pvt_is_gt: true            # use receiver PVT as the evaluation reference and log it separately
-    use_pvt_initial_position: true  # true: initialize ECEF anchor from synchronized receiver PVT
+    use_pvt_initial_position: false # true: use synchronized PVT as ECEF reference; false: use multi-epoch SPP
     gt_file_name: " "
     gt_file_type: 1                    # 1: livox, 2: urban, 3: m2dgr
     outlier_rejection: true            # true: use robust function for gnss factors
@@ -58,8 +58,8 @@ gnss:
     use_secondary: true                # GPS L2, Galileo E5b, BeiDou B2
     use_l5: true                       # add GPS L5/Galileo E5a/BeiDou B2a carrier DD factors
     # HKSC RINEX for 2025-03-17, covering this bag's GPST near 112325 s.
-    base_station_file: "2026-Aug-02_200510" # 2025-03-17-15-11-46.bag
-    # base_station_file: "2025-03-21-08" # 2025-03-21-16-36-43.bag
+    # base_station_file: "2026-Aug-02_200510" # 2025-03-17-15-11-46.bag
+    base_station_file: "2025-03-21-08" # 2025-03-21-16-36-43.bag
     base_epoch_tolerance: 0.05
     # Base RINEX is 1 Hz; keep this independent of 10 Hz rover GNSS period.
     rtk_ambiguity_gap_tolerance: 5
@@ -88,6 +88,11 @@ gnss:
     lambda_min_lock_epochs: 5
     lambda_ratio_threshold: 3.0
     lambda_max_std_cycles: 0.3
+    # CN success-rate lower bound: s=1 with probability 1-epsilon, s=c otherwise.
+    lambda_enable_cn_success_bound: false
+    lambda_cn_contamination_probability: 0.05 # epsilon: contaminated-epoch probability
+    lambda_cn_variance_scale: 25.0            # c: variance (not std-dev) multiplier
+    lambda_min_success_lower_bound: 0.9      # additional gate before integer fixing
     fixed_ambiguity_sigma_cycles: 0.001
 
     # Optional dual-frequency geometry-free cycle-slip detector.
@@ -142,16 +147,39 @@ gnss:
     outlier_thres: 1 # 1                # parameter for robust function of GNSS factors
     outlier_thres_init: 10 # 10         # parameter for robust fucntion of initial GNSS factors
     # Number of GNSS epochs used by batch coarse SPP initialization.
-    window_size: 200
+    window_size: 20
     # Keep the coarse ENU alignment from being dragged by later urban GNSS/DD
     # outliers while retaining graph observability.
     # alignment_roll_pitch_prior_deg: 0.1
     # alignment_yaw_prior_deg: 0.5
     # alignment_anchor_prior_m: 0.2
 
-    alignment_anchor_prior_m: 5.0
-    alignment_roll_pitch_prior_deg: 3.0
-    alignment_yaw_prior_deg: 15.0
+    alignment_anchor_prior_m: 5.0       # ECEF/local alignment anchor prior sigma (m)
+    alignment_roll_pitch_prior_deg: 3 # roll/pitch alignment prior sigma (deg)
+    alignment_yaw_prior_deg: 15        # yaw alignment prior sigma (deg)
+
+    # Robust initialization: raw pseudorange + raw satellite Doppler batch.
+    robust_initialization: false             # false: use the original coarse SPP initialization
+    init_min_horizontal_displacement_m: 0.0 # required horizontal motion (m)
+    init_min_horizontal_speed_mps: 0.5      # moving-epoch speed threshold (m/s)
+    init_min_moving_epochs: 20              # required number of moving epochs
+    init_min_valid_spp_epochs: 20            # required successful per-epoch SPP solutions
+    init_max_iterations: 20                  # maximum robust batch iterations
+    init_pseudorange_sigma_m: 3.0            # raw pseudorange factor sigma (m)
+    init_doppler_sigma_mps: 0.5              # raw Doppler velocity factor sigma (m/s)
+    init_huber_k: 1.5                        # normalized Huber breakpoint
+    init_anchor_prior_sigma_m: 2.0           # strong coarse-SPP ECEF anchor prior (m)
+    init_first_roll_pitch_sigma_deg: 0.2     # static LIO roll/pitch prior on first attitude (deg)
+    init_first_yaw_sigma_deg: 180.0          # weak first-attitude yaw prior (deg)
+    init_lio_position_sigma_m: 0.2           # per-epoch LIO position prior (m)
+    init_lio_velocity_sigma_mps: 0.2         # per-epoch LIO velocity prior (m/s)
+    init_lio_attitude_sigma_deg: 0.5         # per-epoch LIO attitude prior (deg)
+    init_max_anchor_std_m: 10.0              # reject if ECEF-anchor marginal std is larger (m)
+    init_max_rotation_std_deg: 10.0          # reject if global-rotation marginal std is larger (deg)
+    init_max_normalized_rms: 5.0             # reject if final normalized graph RMS is larger
+    init_use_dd_carrier_phase: false           # add carrier-DD float ambiguities to initialization only
+    init_dd_sigma_floor_m: 0.01               # carrier-DD residual modelling floor (m)
+    init_dd_ambiguity_prior_sigma_m: 100.0    # weak float-ambiguity prior sigma (m)
 
     prior_noise: 1000 # 100             # factor cov for initial factors
     marg_noise: 0.1                     # factor cov for marginalized factors

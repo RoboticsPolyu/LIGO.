@@ -46,7 +46,9 @@
 #include <pcl/io/pcd_io.h>
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
+#include <iomanip>
 #include <map>
+#include <sstream>
 #include <unordered_set>
 #include "li_initialization.h"
 #include <malloc.h>
@@ -341,6 +343,8 @@ void writeStateEstimate(double timestamp, const state_output &state,
                << ',' << (gnss ? gnss->rtk_solution_type : "STANDARD")
                << ',' << (gnss ? gnss->ambiguity_fix_status : "DISABLED")
                << ',' << (gnss ? gnss->last_lambda_ratio : 0.0)
+               << ',' << (gnss ? gnss->last_lambda_gaussian_success_lower_bound : 0.0)
+               << ',' << (gnss ? gnss->last_lambda_cn_success_lower_bound : 0.0)
                << ',' << (gnss ? gnss->rtk_float_ambiguity_count : 0)
                << ',' << (gnss ? gnss->rtk_fixed_ambiguity_count : 0)
                << ',' << (gnss ? gnss->rtk_double_difference_factors : 0)
@@ -350,7 +354,7 @@ void writeStateEstimate(double timestamp, const state_output &state,
                << ',' << (gnss ? gnss->rtk_carrier_health_rejected_epoch : 0)
                << ',' << (gnss ? gnss->rtk_carrier_delayed_epoch : 0)
                << ',' << (gnss ? gnss->rtk_mean_satellite_health_epoch : 1.0)
-               << ",2\n";
+               << ",3\n";
 }
 
 /**
@@ -524,9 +528,19 @@ void publishRtkSatellites(const ros::Publisher &publisher,
         label.pose.orientation.w = 1.0;
         label.scale.z = 1.8;
         label.color = blocked ? blocked_points.color : satelliteStageColor(stage);
-        label.text = gnss_comm::sat2str(direction.satellite) +
-                     std::string(" [") + satelliteStageName(stage) +
-                     (blocked ? ", BLOCKED]" : "]");
+        std::ostringstream label_text;
+        label_text << gnss_comm::sat2str(direction.satellite)
+                   << " [" << satelliteStageName(stage);
+        if (blocked) label_text << ", BLOCKED";
+        const double slip_free_seconds =
+            gnss.satelliteSlipFreeTrackingSeconds(direction.satellite);
+        if (slip_free_seconds >= 0.0)
+          label_text << ", LOCK " << std::fixed << std::setprecision(1)
+                     << slip_free_seconds << " s";
+        else
+          label_text << ", LOCK --";
+        label_text << ']';
+        label.text = label_text.str();
         publisher.publish(label);
     }
 

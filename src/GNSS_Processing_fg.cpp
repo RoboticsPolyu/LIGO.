@@ -159,6 +159,7 @@ void GNSSProcess::shiftInitializationWindow(size_t first_index)
     rot_window[destination] = rot_window[source];
     pos_window[destination] = pos_window[source];
     vel_window[destination] = vel_window[source];
+    omg_window[destination] = omg_window[source];
     pos_ecef_window[destination] = pos_ecef_window[source];
   }
   frame_count = static_cast<int>(retained);
@@ -180,7 +181,7 @@ int GNSSProcess::firstValidClockBias(const Eigen::Matrix<double, 7, 1> &rough_xy
   return -1;
 }
 
-void GNSSProcess::Reset() 
+void GNSSProcess::Reset()
 {
   ROS_WARN("Reset GNSSProcess");
   // Clear both the legacy time-differenced carrier history and GNSS window.
@@ -234,6 +235,7 @@ void GNSSProcess::Reset()
   provisional_ambiguities_.clear();
   satellite_health_.clear();
   cycle_slip_states_.clear();
+  carrier_tracking_states_.clear();
   fixed_wide_lanes_.clear();
   reference_satellites_.clear();
   raw_satellite_directions_.clear();
@@ -246,6 +248,8 @@ void GNSSProcess::Reset()
   rtk_dd_added_this_epoch_ = false;
   integer_solution_available = false;
   last_lambda_ratio = 0.0;
+  last_lambda_gaussian_success_lower_bound = 0.0;
+  last_lambda_cn_success_lower_bound = 0.0;
   rtk_synchronized_epochs = 0;
   rtk_base_epoch_misses = 0;
   rtk_zero_factor_epochs = 0;
@@ -279,6 +283,29 @@ void GNSSProcess::Reset()
   }
 
   configureFixedLagSmoother();
+}
+
+double GNSSProcess::satelliteSlipFreeTrackingSeconds(
+    uint32_t satellite) const
+{
+  double latest_timestamp = -std::numeric_limits<double>::infinity();
+  for (const auto &entry : carrier_tracking_states_)
+    if (entry.first.first == satellite)
+      latest_timestamp = std::max(latest_timestamp,
+                                  entry.second.last_timestamp);
+  if (!std::isfinite(latest_timestamp)) return -1.0;
+
+  double longest_seconds = -1.0;
+  for (const auto &entry : carrier_tracking_states_)
+  {
+    if (entry.first.first != satellite ||
+        std::abs(entry.second.last_timestamp - latest_timestamp) > 1.0e-3)
+      continue;
+    longest_seconds = std::max(
+        longest_seconds,
+        entry.second.last_timestamp - entry.second.arc_start_timestamp);
+  }
+  return longest_seconds < 0.0 ? -1.0 : longest_seconds;
 }
 
 void GNSSProcess::configureFixedLagSmoother()
@@ -479,6 +506,7 @@ void GNSSProcess::processGNSS(const std::vector<ObsPtr> &gnss_meas, state_output
       Eigen::Matrix3d omg_skew;
       omg_skew << SKEW_SYM_MATRX(state.omg);
       vel_window[frame_count] = state.vel + state.rot * omg_skew * Tex_imu_r; // .normalized().toRotationMatrix()
+      omg_window[frame_count] = state.omg;
       // vel_window[frame_count] = state.vel;
     }
     gnss_meas_buf[frame_count] = valid_meas; 
@@ -564,11 +592,6 @@ void GNSSProcess::runISAM2opt(void) //
   if (check_state_epoch && p_assign->isamCurrentEstimate.exists(E(0)))
   {
     const auto anchor = p_assign->isamCurrentEstimate.at<gtsam::Vector3>(E(0));
-    ROS_INFO_STREAM(std::fixed << std::setprecision(7)
-                    << "[Check-State] Rover Initial Position E(0) = ["
-                    << anchor.x() << ", "
-                    << anchor.y() << ", "
-                    << anchor.z() << "]");
   }
   if (nolidar) // || invalid_lidar)
   {
@@ -619,6 +642,37 @@ bool GNSSProcess::GNSSLIAlign()
     }
   }
 
+  if (robust_initialization)
+  {
+    const Eigen::Vector2d start_xy = pos_window[0].head<2>();
+    double max_horizontal_displacement = 0.0;
+    int moving_epochs = 0;
+    for (int epoch = 0; epoch <= wind_size; ++epoch)
+    {
+      max_horizontal_displacement = std::max(
+          max_horizontal_displacement,
+          (pos_window[epoch].head<2>() - start_xy).norm());
+      if (vel_window[epoch].head<2>().norm() >=
+          init_min_horizontal_speed_mps)
+        ++moving_epochs;
+    }
+    const bool observable =
+        max_horizontal_displacement >= init_min_horizontal_displacement_m &&
+        moving_epochs >= init_min_moving_epochs;
+    ROS_INFO_STREAM_THROTTLE(
+        2.0, "[GNSS-INIT] motion gate: displacement_m="
+                 << max_horizontal_displacement << '/'
+                 << init_min_horizontal_displacement_m
+                 << " moving_epochs=" << moving_epochs << '/'
+                 << init_min_moving_epochs
+                 << " observable=" << (observable ? "yes" : "no"));
+    if (!observable)
+    {
+      shiftInitializationWindow(1);
+      return false;
+    }
+  }
+
   std::vector<std::vector<ObsPtr>> curr_gnss_meas_buf;
   std::vector<std::vector<EphemBasePtr>> curr_gnss_ephem_buf;
   for (uint32_t i = 0; i <= wind_size; ++i)
@@ -631,7 +685,9 @@ bool GNSSProcess::GNSSLIAlign()
       p_assign->latest_gnss_iono_params);
   const double initialization_time =
       time2sec(gnss_meas_buf[wind_size][0]->time);
-  if (p_assign->pvt_is_gt && use_pvt_initial_position)
+  // PVT seeding is independent of the selected initialization algorithm and
+  // of pvt_is_gt (the latter controls evaluation semantics only).
+  if (use_pvt_initial_position)
   {
     const double pvt_age = std::abs(latest_rtk_pvt_time - initialization_time);
     if (!latest_rtk_pvt_valid || !latest_rtk_pvt_ecef.allFinite() ||
@@ -654,6 +710,18 @@ bool GNSSProcess::GNSSLIAlign()
     shiftInitializationWindow(1);
     return false;
   }
+  if (use_pvt_initial_position)
+  {
+    // Keep the SPP clock-bias estimates, but always replace its position seed
+    // with the synchronized receiver PVT when explicitly requested.
+    rough_xyzt.head<3>() = latest_rtk_pvt_ecef;
+    ROS_INFO_STREAM(
+        "[GNSS-INIT] PVT selected as initial ECEF position: gpst="
+        << std::fixed << std::setprecision(3) << latest_rtk_pvt_time
+        << " ecef_m=[" << latest_rtk_pvt_ecef.transpose() << ']'
+        << " robust_initialization="
+        << (robust_initialization ? "true" : "false"));
+  }
   const int dt_idx = firstValidClockBias(rough_xyzt);
   if (dt_idx < 0)
   {
@@ -664,7 +732,82 @@ bool GNSSProcess::GNSSLIAlign()
   anc_local.setZero();
   yaw_enu_local = 0.0;
   para_rcv_ddt[0] = 0.0;
-  if (p_assign->pvt_is_gt && use_pvt_initial_position)
+  if (robust_initialization)
+  {
+    std::vector<Eigen::Vector3d> local_positions, local_velocities;
+    std::vector<Eigen::Matrix3d> local_attitudes;
+    std::vector<Eigen::Vector3d> local_angular_velocities;
+    local_positions.reserve(wind_size + 1);
+    local_velocities.reserve(wind_size + 1);
+    local_attitudes.reserve(wind_size + 1);
+    local_angular_velocities.reserve(wind_size + 1);
+    for (int epoch = 0; epoch <= wind_size; ++epoch)
+    {
+      local_positions.push_back(
+          pos_window[epoch] - rot_window[epoch] * Tex_imu_r);
+      local_velocities.push_back(
+          vel_window[epoch] - rot_window[epoch] *
+          (omg_window[epoch].cross(Tex_imu_r)));
+      local_attitudes.push_back(rot_window[epoch]);
+      local_angular_velocities.push_back(omg_window[epoch]);
+    }
+    GNSSLIInitializer::RobustAlignmentOptions options;
+    options.max_iterations = init_max_iterations;
+    options.min_valid_spp_epochs = init_min_valid_spp_epochs;
+    options.pseudorange_sigma_m = init_pseudorange_sigma_m;
+    options.doppler_sigma_mps = init_doppler_sigma_mps;
+    options.huber_k = init_huber_k;
+    options.anchor_prior_sigma_m = init_anchor_prior_sigma_m;
+    options.first_roll_pitch_sigma_deg = init_first_roll_pitch_sigma_deg;
+    options.first_yaw_sigma_deg = init_first_yaw_sigma_deg;
+    options.lio_position_sigma_m = init_lio_position_sigma_m;
+    options.lio_velocity_sigma_mps = init_lio_velocity_sigma_mps;
+    options.lio_attitude_sigma_deg = init_lio_attitude_sigma_deg;
+    options.max_anchor_std_m = init_max_anchor_std_m;
+    options.max_rotation_std_deg = init_max_rotation_std_deg;
+    options.max_normalized_rms = init_max_normalized_rms;
+    options.use_dd_carrier_phase = init_use_dd_carrier_phase;
+    options.base_epoch_tolerance_s = base_epoch_tolerance;
+    options.dd_gap_tolerance_s = rtk_ambiguity_gap_tolerance;
+    options.dd_sigma_floor_m = init_dd_sigma_floor_m;
+    options.ambiguity_prior_sigma_m = init_dd_ambiguity_prior_sigma_m;
+    GNSSLIInitializer::RobustAlignmentResult alignment;
+    if (!gnss_li_initializer.factor_graph_alignment(
+            local_positions, local_velocities, local_attitudes,
+            local_angular_velocities, Tex_imu_r, rough_xyzt,
+            &base_station_data_, options,
+            alignment))
+    {
+      ROS_WARN_THROTTLE(
+          2.0, "[GNSS-INIT] joint pseudorange/Doppler batch rejected; sliding window");
+      shiftInitializationWindow(1);
+      return false;
+    }
+    yaw_enu_local = alignment.yaw_rad;
+    para_rcv_ddt[0] = alignment.receiver_clock_drift_mps;
+    R_ecef_enu = alignment.rotation_ecef_local;
+    anc_ecef = alignment.anchor_ecef;
+    Rot_gnss_init = alignment.final_attitude;
+    pos_window[wind_size] = alignment.final_position;
+    vel_window[wind_size] = alignment.final_velocity;
+    for (int system = 0; system < 4; ++system)
+      para_rcv_dt[4 * wind_size + system] =
+          alignment.receiver_clock_bias_m(system);
+    ROS_INFO_STREAM(
+        "[GNSS-INIT] robust initialization converged: rpy_deg=["
+        << alignment.roll_rad * 180.0 / M_PI << ", "
+        << alignment.pitch_rad * 180.0 / M_PI << ", "
+        << yaw_enu_local * 180.0 / M_PI << ']'
+        << " valid_spp_epochs=" << alignment.valid_spp_epochs
+        << " doppler_factors=" << alignment.doppler_factors
+        << " dd_carrier_factors=" << alignment.dd_carrier_factors
+        << " float_ambiguities=" << alignment.float_ambiguities
+        << " clock_drift_mps=" << alignment.receiver_clock_drift_mps
+        << " anchor_std_m=" << alignment.anchor_max_std_m
+        << " rotation_std_deg=" << alignment.rotation_max_std_deg
+        << " normalized_rms=" << alignment.normalized_rms);
+  }
+  else if (use_pvt_initial_position)
   {
     // The PVT position is the antenna position at the current initialization
     // epoch. Convert it to the graph's local-origin anchor rather than setting
@@ -689,7 +832,8 @@ bool GNSSProcess::GNSSLIAlign()
     R_ecef_enu = ecef2rotation(anc_ecef);
     anc_ecef -= R_ecef_enu * mean_antenna_position;
   }
-  para_rcv_dt[4 * wind_size] = rough_xyzt(3 + dt_idx);
+  if (!robust_initialization)
+    para_rcv_dt[4 * wind_size] = rough_xyzt(3 + dt_idx);
     current_smoother_timestamp_ = initialization_time;
     // Seed graph priors only after a valid anchor/alignment has been found.
     SetInit();
@@ -1296,7 +1440,11 @@ void GNSSProcess::addDoubleDifferenceFactors(
       mw_slip = enable_melbourne_wubbena_slip && std::isfinite(mw_sd) &&
           std::abs(mw_jump) > rtk_melbourne_wubbena_slip_threshold;
     }
-    cycle_slip_states_[observation->sat] = {timestamp, gf_sd, mw_sd};
+    const bool detected_slip = lli_slip || gf_slip || mw_slip;
+    const double arc_start_timestamp = continuous && !detected_slip
+        ? previous->second.arc_start_timestamp : timestamp;
+    cycle_slip_states_[observation->sat] = {
+        timestamp, arc_start_timestamp, gf_sd, mw_sd};
     if (gf_slip || mw_slip)
     {
       cycle_slip_satellites.insert(observation->sat);
@@ -1452,6 +1600,39 @@ void GNSSProcess::addDoubleDifferenceFactors(
            normalized_frequency, rtkLossOfLock(rover_lli),
            rtkLossOfLock(base->loss_of_lock)});
     }
+  }
+
+  // Maintain visualization tracking arcs for every usable carrier candidate,
+  // not only dual-frequency satellites that support GF/MW detection.  This
+  // keeps the green RTK-candidate classification and its displayed lock time
+  // based on the same carrier set.
+  for (const uint32_t satellite : cycle_slip_satellites)
+  {
+    for (auto &entry : carrier_tracking_states_)
+    {
+      if (entry.first.first != satellite) continue;
+      entry.second.last_timestamp = timestamp;
+      entry.second.arc_start_timestamp = timestamp;
+    }
+  }
+  std::set<std::pair<uint32_t, uint8_t>> updated_tracking_arcs;
+  for (const Candidate &candidate : candidates)
+  {
+    const uint32_t satellite = observations[candidate.rover_index]->sat;
+    const auto tracking_id = std::make_pair(
+        satellite, static_cast<uint8_t>(candidate.signal_band));
+    if (!updated_tracking_arcs.insert(tracking_id).second) continue;
+
+    auto previous = carrier_tracking_states_.find(tracking_id);
+    const bool continuous = previous != carrier_tracking_states_.end() &&
+        rtkArcIsContinuous(previous->second.last_timestamp, timestamp,
+                           rtk_ambiguity_gap_tolerance);
+    const bool lli_slip = candidate.rover_lock_lost ||
+                          candidate.base_lock_lost;
+    const double arc_start_timestamp = continuous && !lli_slip
+        ? previous->second.arc_start_timestamp : timestamp;
+    carrier_tracking_states_[tracking_id] = {
+        timestamp, arc_start_timestamp};
   }
 
   Eigen::Vector3d rover_ecef;
@@ -1999,6 +2180,10 @@ void GNSSProcess::addDoubleDifferenceFactors(
 
 bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
 {
+  // These diagnostics describe the current attempt, never a stale earlier fix.
+  last_lambda_ratio = 0.0;
+  last_lambda_gaussian_success_lower_bound = 0.0;
+  last_lambda_cn_success_lower_bound = 0.0;
   if (!use_dd_carrier_phase || ambiguities_.empty())
   {
     integer_solution_available = false;
@@ -2172,6 +2357,11 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
           ? lane_result.squared_norms[1] /
                 std::max(lane_result.squared_norms[0], 1.0e-12)
           : 0.0;
+      // Preserve hierarchical ambiguity resolution: a validated wide-lane
+      // constraint improves the conditional covariance used by the final raw
+      // ambiguity solve.  The CN success-bound gate belongs to that final ILS
+      // decision; applying its strict threshold here suppresses wide-lane
+      // conditioning and can make raw ambiguity precision substantially worse.
       if (!lane_result.valid || lane_ratio < lambda_ratio_threshold)
       {
         lane_pairs.erase(lane_pairs.begin() + worst_index);
@@ -2359,17 +2549,14 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
                         << maximum_absolute_correlation
                         << " worst_std_cycles=" << worst_std);
 
-      if (!covariance.allFinite() || worst_std > lambda_max_std_cycles)
+      if (!covariance.allFinite())
       {
-        // Partial ambiguity resolution: retry without the weakest float state.
         if (verbose_attempt)
           ROS_WARN_STREAM(
-              "[RTK-LAMBDA] precision gate rejected key="
+              "[RTK-LAMBDA] non-finite covariance; removing key="
               << gtsam::DefaultKeyFormatter(eligible[worst_index].state->key)
-              << " std_cycles=" << worst_std
-              << " limit=" << lambda_max_std_cycles
               << " subset_before=" << eligible.size());
-        ambiguity_fix_status = "REJECTED_PRECISION";
+        ambiguity_fix_status = "REJECTED_SOLVER";
         eligible.erase(eligible.begin() + worst_index);
         covariance_indices.erase(covariance_indices.begin() + worst_index);
         continue;
@@ -2390,8 +2577,62 @@ bool GNSSProcess::attemptIntegerAmbiguityResolution(double timestamp)
         continue;
       }
 
+      // Compute diagnostics immediately after the two ILS candidates exist.
+      // Precision and CN gates may reject this subset, but its ratio remains
+      // valuable for explaining the rejection and must not be reported as 0.
       last_lambda_ratio = result.squared_norms[1] /
                           std::max(result.squared_norms[0], 1.0e-12);
+
+      double contaminated_component = 0.0;
+      last_lambda_cn_success_lower_bound =
+          LambdaAmbiguityResolver::contaminatedNormalSuccessLowerBound(
+              result.decorrelated_conditional_variances,
+              lambda_cn_contamination_probability,
+              lambda_cn_variance_scale,
+              &last_lambda_gaussian_success_lower_bound,
+              &contaminated_component);
+      if (verbose_attempt ||
+          (lambda_enable_cn_success_bound &&
+           last_lambda_cn_success_lower_bound <
+               lambda_min_success_lower_bound))
+        ROS_INFO_STREAM(
+            "[RTK-SUCCESS] subset=" << eligible.size()
+            << " gaussian_lb=" << std::setprecision(10)
+            << last_lambda_gaussian_success_lower_bound
+            << " ratio=" << last_lambda_ratio
+            << " contaminated_component=" << contaminated_component
+            << " cn_lb=" << last_lambda_cn_success_lower_bound
+            << " epsilon=" << lambda_cn_contamination_probability
+            << " variance_scale=" << lambda_cn_variance_scale
+            << " required=" << lambda_min_success_lower_bound);
+
+      if (worst_std > lambda_max_std_cycles)
+      {
+        // The bound is logged first for diagnosis; the established precision
+        // gate still has priority over ratio/success-bound acceptance.
+        if (verbose_attempt)
+          ROS_WARN_STREAM(
+              "[RTK-LAMBDA] precision gate rejected key="
+              << gtsam::DefaultKeyFormatter(eligible[worst_index].state->key)
+              << " std_cycles=" << worst_std
+              << " limit=" << lambda_max_std_cycles
+              << " subset_before=" << eligible.size());
+        ambiguity_fix_status = "REJECTED_PRECISION";
+        eligible.erase(eligible.begin() + worst_index);
+        covariance_indices.erase(covariance_indices.begin() + worst_index);
+        continue;
+      }
+
+      if (lambda_enable_cn_success_bound &&
+          last_lambda_cn_success_lower_bound <
+              lambda_min_success_lower_bound)
+      {
+        ambiguity_fix_status = "REJECTED_SUCCESS_BOUND";
+        eligible.erase(eligible.begin() + worst_index);
+        covariance_indices.erase(covariance_indices.begin() + worst_index);
+        continue;
+      }
+
       if (!std::isfinite(last_lambda_ratio) ||
           last_lambda_ratio < lambda_ratio_threshold)
       {
@@ -2830,8 +3071,16 @@ void GNSSProcess::SetInit()
     Eigen::Matrix<double, 6, 1> init_vel_bias_vector;
     Eigen::Matrix<double, 12, 1> init_others_vector;
     // init_vel_bias_vector.block<3,1>(0,0) = Rot_gnss_init.transpose() * pos_window[wind_size];
-    init_vel_bias_vector.block<3,1>(0,0) = Eigen::Vector3d::Zero();
-    init_vel_bias_vector.block<3,1>(3,0) = Eigen::Vector3d::Zero(); // vel_window[wind_size];
+    if (robust_initialization)
+    {
+      init_vel_bias_vector.block<3,1>(0,0) = pos_window[wind_size];
+      init_vel_bias_vector.block<3,1>(3,0) = vel_window[wind_size];
+    }
+    else
+    {
+      init_vel_bias_vector.block<3,1>(0,0) = Eigen::Vector3d::Zero();
+      init_vel_bias_vector.block<3,1>(3,0) = Eigen::Vector3d::Zero();
+    }
     init_others_vector.block<3,1>(0,0) = Eigen::Vector3d::Zero(); // vel_window[wind_size];
     init_others_vector.block<3,1>(3,0) = Eigen::Vector3d::Zero(); // vel_window[wind_size];
     init_others_vector.block<3,1>(6,0) = Eigen::Vector3d::Zero(); // vel_window[wind_size];
@@ -2844,7 +3093,9 @@ void GNSSProcess::SetInit()
     p_assign->initialEstimate.insert(A(0), gtsam::Vector6(init_vel_bias_vector));
     p_assign->initialEstimate.insert(O(0), gtsam::Vector12(init_others_vector));
     // p_assign->initialEstimate.insert(B(0), gtsam::Vector4(para_rcv_dt[wind_size*4], para_rcv_dt[wind_size*4+1], para_rcv_dt[wind_size*4+2], para_rcv_dt[wind_size*4+3]));
-    p_assign->initialEstimate.insert(B(0), gtsam::Vector4(para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size])); //(1429495.922912-134967.935, 1429510.167255-134967.935, 1429516.520987-134967.935, 1429082.399893-134967.935)); //
+    p_assign->initialEstimate.insert(B(0), gtsam::Vector4(
+        para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size+1],
+        para_rcv_dt[4*wind_size+2], para_rcv_dt[4*wind_size+3]));
     // p_assign->initialEstimate.insert(C(0), gtsam::Vector1(para_rcv_ddt[wind_size]));
     p_assign->initialEstimate.insert(C(0), gtsam::Vector1(para_rcv_ddt[0])); //(163.119147)); //(161.874045) 
     // p_assign->initialEstimate.insert(Y(0), gtsam::Vector1(yaw_enu_local));
@@ -2865,7 +3116,10 @@ void GNSSProcess::SetInit()
         E(0), gtsam::Vector3(anc_ecef[0], anc_ecef[1], anc_ecef[2]),
         alignment_anchor_prior);
     // gtsam::PriorFactor<gtsam::Vector4> init_dt(B(0), gtsam::Vector4(para_rcv_dt[wind_size*4], para_rcv_dt[wind_size*4+1], para_rcv_dt[wind_size*4+2], para_rcv_dt[wind_size*4+3]), p_assign->priordtNoise);
-    gtsam::PriorFactor<gtsam::Vector4> init_dt(B(0), gtsam::Vector4(para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size]), p_assign->priordtNoise);
+    gtsam::PriorFactor<gtsam::Vector4> init_dt(B(0), gtsam::Vector4(
+        para_rcv_dt[4*wind_size], para_rcv_dt[4*wind_size+1],
+        para_rcv_dt[4*wind_size+2], para_rcv_dt[4*wind_size+3]),
+        p_assign->priordtNoise);
     // gtsam::PriorFactor<gtsam::Vector1> init_ddt(C(0), gtsam::Vector1(para_rcv_ddt[wind_size]), p_assign->priorddtNoise);
     gtsam::PriorFactor<gtsam::Vector1> init_ddt(C(0), gtsam::Vector1(para_rcv_ddt[0]), p_assign->priorddtNoise); // (161.874045) 163.119147
     gtsam::PriorFactor<gtsam::Rot3> init_rot_(R(0), gtsam::Rot3(Rot_gnss_init), p_assign->priorrotNoise);

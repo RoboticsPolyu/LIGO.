@@ -559,6 +559,53 @@ TEST(LambdaAmbiguityResolver, RejectsInvalidCovariancesAndDimensions)
       floating, Eigen::Matrix3d::Identity()).valid);
 }
 
+TEST(LambdaAmbiguityResolver, ComputesGaussianBootstrapSuccessRate)
+{
+  Eigen::Vector2d variances(0.04, 0.09);
+  const double expected =
+      std::erf(1.0 / (2.0 * std::sqrt(2.0 * variances[0]))) *
+      std::erf(1.0 / (2.0 * std::sqrt(2.0 * variances[1])));
+  EXPECT_NEAR(LambdaAmbiguityResolver::bootstrapSuccessRate(variances),
+              expected, 1.0e-14);
+}
+
+TEST(LambdaAmbiguityResolver, ComputesContaminatedNormalMixtureBound)
+{
+  Eigen::Vector3d variances(0.01, 0.02, 0.03);
+  constexpr double epsilon = 0.08;
+  constexpr double scale = 25.0;
+  double clean = 0.0;
+  double contaminated = 0.0;
+  const double bound =
+      LambdaAmbiguityResolver::contaminatedNormalSuccessLowerBound(
+          variances, epsilon, scale, &clean, &contaminated);
+  EXPECT_NEAR(bound, (1.0 - epsilon) * clean + epsilon * contaminated,
+              1.0e-14);
+  EXPECT_NEAR(clean,
+              LambdaAmbiguityResolver::bootstrapSuccessRate(variances),
+              1.0e-14);
+  EXPECT_NEAR(contaminated,
+              LambdaAmbiguityResolver::bootstrapSuccessRate(variances, scale),
+              1.0e-14);
+  EXPECT_LT(contaminated, clean);
+  EXPECT_LE(bound, clean);
+  EXPECT_GE(bound, contaminated);
+}
+
+TEST(LambdaAmbiguityResolver, ExposesPositiveReducedConditionalVariances)
+{
+  const Eigen::Vector2d floating(0.17, -0.26);
+  Eigen::Matrix2d covariance;
+  covariance << 0.08, 0.06, 0.06, 0.09;
+  const LambdaResult result =
+      LambdaAmbiguityResolver::solve(floating, covariance, 2);
+  ASSERT_TRUE(result.valid) << result.error;
+  ASSERT_EQ(result.decorrelated_conditional_variances.size(), 2);
+  EXPECT_TRUE((result.decorrelated_conditional_variances.array() > 0.0).all());
+  EXPECT_NEAR(result.decorrelated_conditional_variances.prod(),
+              covariance.determinant(), 1.0e-12);
+}
+
 TEST(RtkSatelliteVisualization, ConvertsEcefLineOfSightToLocalFrame)
 {
   const Eigen::Vector3d receiver(10.0, 20.0, 30.0);

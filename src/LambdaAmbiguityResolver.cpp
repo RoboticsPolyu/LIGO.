@@ -14,7 +14,55 @@ namespace
 double nearestInteger(double value) { return std::floor(value + 0.5); }
 // Initial direction for zig-zag enumeration around the nearest integer.
 double sign(double value) { return value <= 0.0 ? -1.0 : 1.0; }
+
+double logBootstrapSuccessRate(const Eigen::VectorXd &variances,
+                               double variance_scale)
+{
+  if (variances.size() == 0 || !variances.allFinite() ||
+      !std::isfinite(variance_scale) || variance_scale <= 0.0)
+    return -std::numeric_limits<double>::infinity();
+  double log_probability = 0.0;
+  for (int index = 0; index < variances.size(); ++index)
+  {
+    if (variances[index] <= 0.0)
+      return -std::numeric_limits<double>::infinity();
+    const double argument =
+        1.0 / (2.0 * std::sqrt(2.0 * variance_scale * variances[index]));
+    const double probability = std::erf(argument);
+    if (!(probability > 0.0) || !std::isfinite(probability))
+      return -std::numeric_limits<double>::infinity();
+    log_probability += std::log(probability);
+  }
+  return log_probability;
+}
 }  // namespace
+
+double LambdaAmbiguityResolver::bootstrapSuccessRate(
+    const Eigen::VectorXd &conditional_variances, double variance_scale)
+{
+  const double log_probability =
+      logBootstrapSuccessRate(conditional_variances, variance_scale);
+  return std::isfinite(log_probability) ? std::exp(log_probability) : 0.0;
+}
+
+double LambdaAmbiguityResolver::contaminatedNormalSuccessLowerBound(
+    const Eigen::VectorXd &conditional_variances,
+    double contamination_probability, double contamination_variance_scale,
+    double *clean_component, double *contaminated_component)
+{
+  if (!std::isfinite(contamination_probability) ||
+      contamination_probability < 0.0 || contamination_probability > 1.0 ||
+      !std::isfinite(contamination_variance_scale) ||
+      contamination_variance_scale <= 1.0)
+    return 0.0;
+  const double clean = bootstrapSuccessRate(conditional_variances, 1.0);
+  const double contaminated = bootstrapSuccessRate(
+      conditional_variances, contamination_variance_scale);
+  if (clean_component) *clean_component = clean;
+  if (contaminated_component) *contaminated_component = contaminated;
+  return (1.0 - contamination_probability) * clean +
+         contamination_probability * contaminated;
+}
 
 LambdaResult LambdaAmbiguityResolver::solve(
     const Eigen::VectorXd &float_ambiguities, const Eigen::MatrixXd &covariance,
@@ -50,6 +98,7 @@ LambdaResult LambdaAmbiguityResolver::solve(
   }
   transform = Eigen::MatrixXd::Identity(dimension, dimension);
   reduce(lower, diagonal, transform);
+  result.decorrelated_conditional_variances = diagonal;
 
   // Search in the decorrelated basis because its conditional variances form a
   // much smaller enumeration tree than the original correlated ambiguities.
