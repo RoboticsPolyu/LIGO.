@@ -809,7 +809,9 @@ int main(int argc, char** argv)
 {
     ros::init(argc, argv, "laserMapping");
     ros::NodeHandle nh("~");
-    ros::AsyncSpinner spinner(0);
+    // Use exactly one callback-processing mechanism. One callback thread keeps
+    // callbacks ordered while the mapping loop consumes protected queues.
+    ros::AsyncSpinner spinner(1);
     spinner.start();
     readParameters(nh);
     cout<<"lidar_type: "<<lidar_type<<endl;
@@ -987,7 +989,6 @@ int main(int argc, char** argv)
     while (status)
     {
         if (flg_exit) break;
-        ros::spinOnce();
         if(sync_packages(Measures, p_gnss->gnss_msg))
         {
             if (flg_reset)

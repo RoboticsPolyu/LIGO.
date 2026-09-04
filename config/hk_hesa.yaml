@@ -5,6 +5,9 @@ common:
     con_frame_num: 1 # the number of frames combined
     scan_rate: 10 # number of scaned circles (360 degree) in one second
 
+diagnostics:
+    message_delay_warn_threshold: 2.0 # WARN when callback processing is this many seconds late
+
 preprocess:
     lidar_type: 4
     scan_line: 32 
@@ -48,8 +51,8 @@ gnss:
     ephem_from_rinex: false            # true: read ephem from rinex. false: get ephem from rosbag
     ephem_file_name: " "
     obs_from_rinex: false              # true: read gnss obs (e.g., pseudo range, doppler, carrier-phase) from rinex. false: get obs from rosbag
-    pvt_is_gt: true           # false: load ground truth from gt_file_name
-    gt_file_name: "/media/psf/Downloads/20260508_gt.txt"
+    pvt_is_gt: false           # false: load ground truth from gt_file_name
+    gt_file_name: "/media/psf/GNSS+LiDAR/20260508_gt.txt"
     gt_file_type: 4            # 1: livox, 2: urban, 3: m2dgr, 4: Inertial Explorer
     outlier_rejection: true            # true: use robust function for gnss factors
     psr_dopp_weight: 1 # 10
@@ -79,30 +82,37 @@ gnss:
     rtk_prefit_process_sigma_m: 0.25    # atmosphere/model change per base epoch
     rtk_enable_delayed_ambiguity_admission: true
     rtk_ambiguity_admission_epochs: 3   # consistent epochs before graph admission
+    rtk_backfill_delayed_factors: false  # insert accepted provisional DDs at their original epochs
     rtk_enable_satellite_health: true
     rtk_health_min_score: 0.20
     rtk_health_recovery_rate: 0.10
     rtk_health_failure_decay: 0.50
     rtk_health_max_sigma_scale: 5.0     # covariance inflation at low health
     # LAMBDA partial ambiguity resolution and fix-and-hold constraints.
-    enable_integer_fixing: false
+    enable_integer_fixing: true
     # This dataset normally has three stable integer-compatible DD arcs after
     # elevation filtering; covariance and ratio gates still protect the fix.
-    lambda_min_ambiguities: 5
+    lambda_min_ambiguities: 3
     # The minimum number of epochs to hold a fixed ambiguity before releasing it.
-    lambda_min_lock_epochs: 10
+    lambda_min_lock_epochs: 5
     # The minimum ratio of the best to second-best integer solution.
     lambda_ratio_threshold: 3.0
     # The maximum normalized standard deviation of the fixed integer solution.
     lambda_max_std_cycles: 0.3
+    # CN success-rate lower bound: s=1 with probability 1-epsilon, s=c otherwise.
+    lambda_enable_cn_success_bound: false
+    lambda_cn_contamination_probability: 0.05 # epsilon: contaminated-epoch probability
+    lambda_cn_variance_scale: 25.0            # c: variance (not std-dev) multiplier
+    lambda_min_success_lower_bound: 0.9      # additional gate before integer fixing
+    fixed_ambiguity_sigma_cycles: 0.001
 
     # Optional dual-frequency geometry-free cycle-slip detector.
-    enable_geometry_free_slip: false
+    enable_geometry_free_slip: true
     # The maximum absolute geometry-free residual to accept a carrier-phase factor.
     rtk_geometry_free_slip_threshold: 0.1
     # Dual-frequency Melbourne-Wubbena detector complements GF with an
     # independent code/carrier wide-lane combination.
-    enable_melbourne_wubbena_slip: false
+    enable_melbourne_wubbena_slip: true
     rtk_melbourne_wubbena_slip_threshold: 2.0
     max_satellites: 15
     azimuth_sector_degrees: 18.0
@@ -152,16 +162,48 @@ gnss:
     window_size: 10 # <= 10             # window size of GNSS observations used for intialization
     # P(0) is initialized as ENU-to-ECEF times yaw. Gravity makes map tilt
     # known much more accurately than heading, so constrain roll/pitch tightly.
-    alignment_roll_pitch_prior_deg: 1.0
-    alignment_yaw_prior_deg: 5.0
-    alignment_anchor_prior_m: 5.0
+    # alignment_roll_pitch_prior_deg: 1.0
+    # alignment_yaw_prior_deg: 5.0
+    # alignment_anchor_prior_m: 5.0
+
+    alignment_anchor_prior_m: 5.0       # ECEF/local alignment anchor prior sigma (m)
+    alignment_roll_pitch_prior_deg: 3 # roll/pitch alignment prior sigma (deg)
+    alignment_yaw_prior_deg: 15        # yaw alignment prior sigma (deg)
+
+    # Robust initialization: raw pseudorange + raw satellite Doppler batch.
+    robust_initialization: true             # false: use the original coarse SPP initialization
+    init_min_horizontal_displacement_m: 2.0 # required horizontal motion (m)
+    init_min_horizontal_speed_mps: 0.5      # moving-epoch speed threshold (m/s)
+    init_min_moving_epochs: 5              # required number of moving epochs
+    init_min_valid_spp_epochs: 20            # required successful per-epoch SPP solutions
+    init_max_iterations: 20                  # maximum robust batch iterations
+    init_pseudorange_sigma_m: 3.0            # raw pseudorange factor sigma (m)
+    init_doppler_sigma_mps: 0.5              # raw Doppler velocity factor sigma (m/s)
+    init_huber_k: 1.5                        # normalized Huber breakpoint
+    init_anchor_prior_sigma_m: 2.0           # strong coarse-SPP ECEF anchor prior (m)
+    init_first_roll_pitch_sigma_deg: 0.2     # static LIO roll/pitch prior on first attitude (deg)
+    init_first_yaw_sigma_deg: 180.0          # weak first-attitude yaw prior (deg)
+    init_lio_position_sigma_m: 0.2           # per-epoch LIO position prior (m)
+    init_lio_velocity_sigma_mps: 0.2         # per-epoch LIO velocity prior (m/s)
+    init_lio_attitude_sigma_deg: 0.5         # per-epoch LIO attitude prior (deg)
+    init_max_anchor_std_m: 10.0              # reject if ECEF-anchor marginal std is larger (m)
+    init_max_rotation_std_deg: 10.0          # reject if global-rotation marginal std is larger (deg)
+    init_max_normalized_rms: 5.0             # reject if final normalized graph RMS is larger
+    init_use_dd_carrier_phase: false           # add carrier-DD float ambiguities to initialization only
+    init_dd_sigma_floor_m: 0.01               # carrier-DD residual modelling floor (m)
+    init_dd_ambiguity_prior_sigma_m: 100.0    # weak float-ambiguity prior sigma (m)
+
     prior_noise: 1000 # 100             # factor cov for initial factors
     marg_noise: 0.1                     # factor cov for marginalized factors
-    odo_noise: 0.1 # 0.1 10                # factor cov for LiDAR-Inertial factors
+    lio_navigation_residual_variance: 0.1 # variance scale after normalized LIO information
     grav_noise: 0.1 # 0.1 0.5           # factor cov for gravity factors
     psr_dopp_noise: 1.0                # factor cov for pseudo-range factors
     cp_noise: 0.1                       # factor cov for carrier-phase factors
     gnss_ekf_noise: 0.01 # 0.1          # measurement cov for gnss in ekf of front-end
+    frontend_position_variance_floor: 0.04    # minimum backend position variance used by ESKF [m^2]
+    frontend_velocity_variance_floor: 0.04    # minimum backend velocity variance used by ESKF [(m/s)^2]
+    frontend_attitude_variance_floor: 0.00121847 # minimum attitude variance, (2 deg)^2 [rad^2]
+    frontend_measurement_variance_ceiling: 100.0 # eigenvalue ceiling for backend covariance
     gnss_local_online_sync: false                       # if perform online synchronization betwen GNSS and local time
     local_trigger_info_topic: "/external_trigger"       # external trigger info of the local sensor, if `gnss_local_online_sync` is true
     gnss_local_time_diff: 18.0 # 27.062                 # difference between GNSS and local time (s), if `gnss_local_online_sync` is false

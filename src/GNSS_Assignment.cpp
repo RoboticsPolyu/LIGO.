@@ -98,7 +98,7 @@ void GNSSAssignment::initNoises( void ) // maybe usable!
     margposNoise = gtsam::noiseModel::Diagonal::Variances(margposNoiseVector6);
 
     gtsam::Vector odomaNoiseVector12(12);
-    odomaNoiseVector12 <<grav_noise, grav_noise, grav_noise, odo_noise / 10, odo_noise / 10, odo_noise / 10, odo_noise / 10, odo_noise / 10, odo_noise / 10, odo_noise / 10, odo_noise / 10, odo_noise / 10;
+    odomaNoiseVector12 <<grav_noise, grav_noise, grav_noise, lio_navigation_residual_variance / 10, lio_navigation_residual_variance / 10, lio_navigation_residual_variance / 10, lio_navigation_residual_variance / 10, lio_navigation_residual_variance / 10, lio_navigation_residual_variance / 10, lio_navigation_residual_variance / 10, lio_navigation_residual_variance / 10, lio_navigation_residual_variance / 10;
     // odomaNoiseVector12 << marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise;
     odomaNoise = gtsam::noiseModel::Diagonal::Variances(odomaNoiseVector12);
 
@@ -139,19 +139,13 @@ void GNSSAssignment::initNoises( void ) // maybe usable!
     // ddtNoiseVector1_init << ddt_noise * 0.1;
     // ddtNoise_init = gtsam::noiseModel::Diagonal::Variances(ddtNoiseVector1_init);
 
-    gtsam::Vector odomNoiseVector27(27);
-    odomNoiseVector27 << grav_noise, grav_noise, grav_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, 
+    gtsam::Vector lioFactorNoiseVariances(27);
+    lioFactorNoiseVariances << grav_noise, grav_noise, grav_noise, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance,
                             marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise, marg_noise;
-    odomNoise = gtsam::noiseModel::Diagonal::Variances(odomNoiseVector27); // should be related to the time, maybe proportional
-    // gtsam::Vector relatNoiseVector6(6);
-    // relatNoiseVector6 << odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise; //, odo_noise, odo_noise, odo_noise;
-    // relatNoise = gtsam::noiseModel::Diagonal::Variances(relatNoiseVector6);
-    // gtsam::Vector odomNoiseVector3(3);
-    // odomNoiseVector3 << odo_noise, odo_noise, odo_noise; //, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise;
-    // odomNoise = gtsam::noiseModel::Diagonal::Variances(odomNoiseVector3); // should be related to the imu noise
+    lio_factor_noise_model = gtsam::noiseModel::Diagonal::Variances(lioFactorNoiseVariances); // should be related to the time, maybe proportional
     gtsam::Vector odomNoiseVector15(15);
-    odomNoiseVector15 << odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise,
-                        odo_noise, odo_noise, odo_noise, odo_noise, odo_noise, odo_noise;
+    odomNoiseVector15 << lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance,
+                        lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance, lio_navigation_residual_variance;
     odomNoiseIMU = gtsam::noiseModel::Diagonal::Variances(odomNoiseVector15); // should be related to the imu noise
     // odomNoiseIMU = gtsam::noiseModel::Robust::Create(
     //                 gtsam::noiseModel::mEstimator::Cauchy::Create(10), // optional: replacing Cauchy by DCS or GemanMcClure is okay but Cauchy is empirically good.
@@ -177,8 +171,7 @@ void GNSSAssignment::initNoises( void ) // maybe usable!
 
 
       robustpsrdoppNoise_init = gtsam::noiseModel::Robust::Create(
-                      gtsam::noiseModel::mEstimator::Cauchy::Create(outlier_thres_init), // optional: replacing Cauchy by DCS or GemanMcClure is okay but Cauchy is empirically good.
-                      // gtsam::noiseModel::mEstimator::Huber::Create(outlier_thres), // optional: replacing Cauchy by DCS or GemanMcClure is okay but Cauchy is empirically good.
+                      gtsam::noiseModel::mEstimator::Cauchy::Create(outlier_thres_init),
                       gtsam::noiseModel::Diagonal::Variances(robustpsrdoppNoiseVector2));
 
       robustcpNoise = gtsam::noiseModel::Robust::Create(
@@ -187,8 +180,7 @@ void GNSSAssignment::initNoises( void ) // maybe usable!
                       gtsam::noiseModel::Diagonal::Variances(robustcpNoiseVector1));
 
       robustcpNoise_init = gtsam::noiseModel::Robust::Create(
-                      gtsam::noiseModel::mEstimator::Cauchy::Create(outlier_thres_init), // optional: replacing Cauchy by DCS or GemanMcClure is okay but Cauchy is empirically good.
-                      // gtsam::noiseModel::mEstimator::Huber::Create(outlier_thres), // optional: replacing Cauchy by DCS or GemanMcClure is okay but Cauchy is empirically good.
+                      gtsam::noiseModel::mEstimator::Cauchy::Create(outlier_thres_init),
                       gtsam::noiseModel::Diagonal::Variances(robustcpNoiseVector1));
     //   ddtNoise = gtsam::noiseModel::Robust::Create(
     //                   gtsam::noiseModel::mEstimator::Cauchy::Create(outlier_thres), // optional: replacing Cauchy by DCS or GemanMcClure is okay but Cauchy is empirically good.

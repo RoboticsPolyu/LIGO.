@@ -241,6 +241,13 @@ class GNSSProcess
   bool Evaluate(state_output &state);
   state_output state_const_;
   state_output state_const_last;
+  Eigen::Matrix<double, 9, 9> frontend_measurement_covariance =
+      Eigen::Matrix<double, 9, 9>::Identity();
+  bool frontend_measurement_covariance_valid = false;
+  double frontend_position_variance_floor = 0.04;
+  double frontend_velocity_variance_floor = 0.04;
+  double frontend_attitude_variance_floor = 0.00121847;
+  double frontend_measurement_variance_ceiling = 100.0;
   double relative_sqrt_info = 10;
   double cp_weight = 1.0;
   // Base/rover RTK controls. The legacy pseudorange/Doppler path remains on
@@ -268,6 +275,7 @@ class GNSSProcess
   double rtk_prefit_process_sigma_m = 0.25;
   bool rtk_enable_delayed_ambiguity_admission = true;
   int rtk_ambiguity_admission_epochs = 3;
+  bool rtk_backfill_delayed_factors = true;
   bool rtk_enable_satellite_health = true;
   double rtk_health_min_score = 0.20;
   double rtk_health_recovery_rate = 0.10;
@@ -402,10 +410,20 @@ class GNSSProcess
         carrier_tracking_states_;
     struct ProvisionalAmbiguityArc
     {
+      struct BufferedMeasurement
+      {
+        size_t frame_index = 0;
+        Eigen::Vector3d antenna_offset = Eigen::Vector3d::Zero();
+        Eigen::Vector3d satellite_ecef = Eigen::Vector3d::Zero();
+        Eigen::Vector3d reference_ecef = Eigen::Vector3d::Zero();
+        double measured_m = 0.0;
+        double effective_sigma_m = 0.0;
+      };
       double last_timestamp = 0.0;
       int consecutive_epochs = 0;
       double mean_ambiguity_m = 0.0;
       double squared_deviation_sum = 0.0;
+      std::vector<BufferedMeasurement> buffered_measurements;
     };
     struct SatelliteHealthState
     {
@@ -428,7 +446,7 @@ class GNSSProcess
     std::set<uint32_t> nlos_blocked_satellites_;
     size_t latest_input_satellite_count_ = 0;
     size_t latest_valid_satellite_count_ = 0;
-
+ private:
     const ObsPtr obs;
     const EphemBasePtr ephem;
     const std::vector<double> iono_paras;

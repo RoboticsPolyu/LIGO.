@@ -550,6 +550,58 @@ def shade_fixed_solution_regions(
             axis.legend(loc="best")
 
 
+def shade_estimator_rtk_status_regions(
+    axes: Iterable[plt.Axes],
+    elapsed: np.ndarray,
+    status: np.ndarray,
+) -> None:
+    """Shade STANDARD/FLOAT/FIXED estimator intervals on validation plots."""
+    elapsed = np.asarray(elapsed, dtype=float)
+    raw_status = np.char.upper(np.asarray(status, dtype=str))
+    normalized = np.full(raw_status.shape, "STANDARD", dtype="U8")
+    normalized[np.char.find(raw_status, "FLOAT") >= 0] = "FLOAT"
+    normalized[np.char.startswith(raw_status, "FIXED")] = "FIXED"
+    finite = np.isfinite(elapsed)
+    elapsed, normalized = elapsed[finite], normalized[finite]
+    if elapsed.size == 0:
+        return
+
+    order = np.argsort(elapsed, kind="stable")
+    elapsed, normalized = elapsed[order], normalized[order]
+    typical_step = (
+        float(np.median(np.diff(elapsed))) if elapsed.size > 1 else 0.1
+    )
+    typical_step = max(typical_step, 1.0e-3)
+    axes = tuple(axes)
+    original_limits = [axis.get_xlim() for axis in axes]
+    styles = {
+        "STANDARD": ("#7F7F7F", 0.055, "Estimator STANDARD"),
+        "FLOAT": ("#E69F00", 0.11, "Estimator FLOAT"),
+        "FIXED": ("#009E73", 0.14, "Estimator FIXED / FIXED_HOLD"),
+    }
+    label_used = set()
+    boundaries = np.r_[0, np.flatnonzero(normalized[1:] != normalized[:-1]) + 1,
+                       elapsed.size]
+    for start, stop in zip(boundaries[:-1], boundaries[1:]):
+        state = normalized[start]
+        color, alpha, label = styles[state]
+        left = elapsed[start]
+        right = elapsed[stop] if stop < elapsed.size else elapsed[-1] + typical_step
+        for axis, limits in zip(axes, original_limits):
+            visible_left = max(left, limits[0])
+            visible_right = min(right, limits[1])
+            if visible_right <= visible_left:
+                continue
+            axis.axvspan(
+                visible_left, visible_right, color=color, alpha=alpha,
+                linewidth=0, zorder=0,
+                label=label if (state, id(axis)) not in label_used else None,
+            )
+            label_used.add((state, id(axis)))
+    for axis, limits in zip(axes, original_limits):
+        axis.set_xlim(limits)
+
+
 def plot_velocity(
     axis: plt.Axes, elapsed: np.ndarray, velocity: np.ndarray, title: str
 ) -> None:
@@ -1012,12 +1064,14 @@ def main() -> None:
             if not args.ground_truth.is_file():
                 raise FileNotFoundError(f"ground-truth file does not exist: {args.ground_truth}")
             gt_timestamp, gt_position = load_inertial_explorer_gt(
-                args.ground_truth, timestamp_ecef[0], timestamp_ecef[-1]
+                args.ground_truth, estimate_gpst_timestamp[0],
+                estimate_gpst_timestamp[-1]
             )
             # Compare synchronized points: interpolate the dense IE truth onto
             # the estimator timestamps before applying the same rigid transform.
             matched_gt_ecef = np.column_stack([
-                np.interp(timestamp_ecef, gt_timestamp, gt_position[:, component])
+                np.interp(estimate_gpst_timestamp, gt_timestamp,
+                          gt_position[:, component])
                 for component in range(3)
             ])
             plotted_gt = (matched_gt_ecef if args.absolute_ecef else
@@ -1295,7 +1349,24 @@ def main() -> None:
             ratio_axis.set_ylabel("second / best squared norm")
             ratio_axis.set_title("Integer validation ratio")
             ratio_axis.grid(True, alpha=0.3)
+            if "rtk_solution_type" in available_columns:
+                success_rtk_status = np.asarray(
+                    data["rtk_solution_type"], dtype=str
+                )[success_mask]
+                shade_estimator_rtk_status_regions(
+                    (probability_axis, ratio_axis), success_time,
+                    success_rtk_status,
+                )
+            elif "rtk_fix_status" in available_columns:
+                success_rtk_status = np.asarray(
+                    data["rtk_fix_status"], dtype=str
+                )[success_mask]
+                shade_estimator_rtk_status_regions(
+                    (probability_axis, ratio_axis), success_time,
+                    success_rtk_status,
+                )
             ratio_axis.legend(loc="best")
+            probability_axis.legend(loc="best", ncol=2)
 
     figures = [
         (trajectory_3d_figure, "3d_trajectories", "3D trajectories"),

@@ -76,6 +76,7 @@ float  DET_RANGE = 450;
 bool   imu_en = true;
 bool   init_with_imu = true;
 double imu_time_inte = 0.005, gnss_ekf_noise = 0.01;
+double message_delay_warn_threshold = 2.0;
 double laser_point_cov = 0.01, acc_norm;
 double vel_cov, acc_cov_input, gyr_cov_input;
 double gyr_cov_output, acc_cov_output, b_gyr_cov, b_acc_cov;
@@ -185,11 +186,21 @@ void readParameters(ros::NodeHandle &nh)
   nh.param<int>("pcd_save/interval", pcd_save_interval, -1);
 
   nh.param<double>("mapping/lidar_time_inte",lidar_time_inte,0.1);
+  nh.param<double>("diagnostics/message_delay_warn_threshold",
+                   message_delay_warn_threshold, 2.0);
 //   nh.param<double>("mapping/lidar_meas_cov",laser_point_cov,0.1);
   nh.param<bool>("mapping/dyn_filter",dyn_filter,1);
   nh.param<double>("mapping/dyn_filter_resolution",dyn_filter_resolution,0.1);
   // nh.param<double>("gnss/odo_weight",p_gnss->odo_weight, 0.1);
-  nh.param<double>("gnss/gnss_ekf_noise",gnss_ekf_noise,0.01);
+        nh.param<double>("gnss/gnss_ekf_noise",gnss_ekf_noise,0.01);
+  nh.param<double>("gnss/frontend_position_variance_floor",
+                   p_gnss->frontend_position_variance_floor, 0.04);
+  nh.param<double>("gnss/frontend_velocity_variance_floor",
+                   p_gnss->frontend_velocity_variance_floor, 0.04);
+  nh.param<double>("gnss/frontend_attitude_variance_floor",
+                   p_gnss->frontend_attitude_variance_floor, 0.00121847);
+  nh.param<double>("gnss/frontend_measurement_variance_ceiling",
+                   p_gnss->frontend_measurement_variance_ceiling, 100.0);
   nh.param<vector<double>>("gnss/gnss_extrinsic_T", extrinT_gnss, vector<double>());
   nh.param<vector<double>>("gnss/gnss_extrinsic_R", extrinR_gnss, vector<double>());
 
@@ -252,6 +263,8 @@ void readParameters(ros::NodeHandle &nh)
                        p_gnss->rtk_enable_delayed_ambiguity_admission, true);
         nh.param<int>("gnss/rtk_ambiguity_admission_epochs",
                       p_gnss->rtk_ambiguity_admission_epochs, 3);
+        nh.param<bool>("gnss/rtk_backfill_delayed_factors",
+                       p_gnss->rtk_backfill_delayed_factors, true);
         nh.param<bool>("gnss/rtk_enable_satellite_health",
                        p_gnss->rtk_enable_satellite_health, true);
         nh.param<double>("gnss/rtk_health_min_score",
@@ -336,7 +349,8 @@ void readParameters(ros::NodeHandle &nh)
         nh.param<double>("gnss/ddt_noise",p_gnss->p_assign->ddt_noise, 0.10);
         nh.param<double>("gnss/dt_noise",p_gnss->p_assign->dt_noise, 0.10);
         nh.param<double>("gnss/psr_dopp_noise",p_gnss->p_assign->psr_dopp_noise,0.1);
-        nh.param<double>("gnss/odo_noise",p_gnss->p_assign->odo_noise,0.1);
+        nh.param<double>("gnss/lio_navigation_residual_variance",
+                         p_gnss->p_assign->lio_navigation_residual_variance, 0.1);
         nh.param<double>("gnss/grav_noise",p_gnss->p_assign->grav_noise,0.1);
         nh.param<double>("gnss/cp_noise",p_gnss->p_assign->cp_noise,0.1);
         nh.param<double>("gnss/gnss_psr_std_thres",p_gnss->p_assign->gnss_psr_std_threshold, 2.0);

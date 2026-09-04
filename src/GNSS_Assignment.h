@@ -136,7 +136,7 @@ class GNSSAssignment
         double marg_noise = 0.01;
         double ddt_noise = 0.01;
         double dt_noise = 0.01;
-        double odo_noise = 0.01;
+        double lio_navigation_residual_variance = 0.01;
         double grav_noise = 0.01;
         double psr_dopp_noise = 0.01;
         double cp_noise = 0.01;
@@ -170,7 +170,7 @@ class GNSSAssignment
         gtsam::noiseModel::Base::shared_ptr priorddtNoise;
         gtsam::noiseModel::Base::shared_ptr ddtNoise;
         gtsam::noiseModel::Base::shared_ptr ddtNoise_init;
-        gtsam::noiseModel::Base::shared_ptr odomNoise;
+        gtsam::noiseModel::Base::shared_ptr lio_factor_noise_model;
         gtsam::noiseModel::Base::shared_ptr odomaNoise;
         // gtsam::noiseModel::Diagonal::shared_ptr odomNoiseIMU;
         gtsam::noiseModel::Base::shared_ptr odomNoiseIMU;

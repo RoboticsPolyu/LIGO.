@@ -121,6 +121,22 @@ Eigen::Vector3d visualizationSatelliteEcef(const ObsPtr &observation,
       ? eph2pos(observation->time, broadcast_ephemeris, nullptr)
       : Eigen::Vector3d::Zero();
 }
+
+bool sanitizeFrontendCovariance(Eigen::Matrix<double, 9, 9> &covariance,
+                                double maximum_variance)
+{
+  if (!covariance.allFinite() || maximum_variance <= 0.0) return false;
+  covariance = 0.5 * (covariance + covariance.transpose());
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 9, 9>> solver(covariance);
+  if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
+    return false;
+  const auto eigenvalues = solver.eigenvalues().cwiseMax(1.0e-9)
+                               .cwiseMin(maximum_variance);
+  covariance = solver.eigenvectors() * eigenvalues.asDiagonal() *
+               solver.eigenvectors().transpose();
+  return covariance.allFinite();
+}
+
 }  // namespace
 
 // Processing order:
@@ -268,6 +284,8 @@ void GNSSProcess::Reset()
   rtk_carrier_health_rejected_epoch = 0;
   rtk_carrier_delayed_epoch = 0;
   rtk_mean_satellite_health_epoch = 1.0;
+  frontend_measurement_covariance.setIdentity();
+  frontend_measurement_covariance_valid = false;
   frame_num = 0;
   last_gnss_time = 0.0;
   first_gnss_time = 0.0;
@@ -1085,6 +1103,49 @@ void GNSSProcess::updateStateFromEstimate(state_output &state)
   state_const_.rot = p_assign->isamCurrentEstimate.at<gtsam::Rot3>(R(frame_num - 1)).matrix();
   state_const_.pos = position_velocity.segment<3>(0);
   state_const_.vel = position_velocity.segment<3>(3);
+  frontend_measurement_covariance_valid = false;
+  try
+  {
+    const gtsam::Matrix navigation_covariance =
+        p_assign->optimizer().marginalCovariance(A(frame_num - 1));
+    const gtsam::Matrix attitude_covariance =
+        p_assign->optimizer().marginalCovariance(R(frame_num - 1));
+    if (navigation_covariance.rows() == 6 && navigation_covariance.cols() == 6 &&
+        attitude_covariance.rows() == 3 && attitude_covariance.cols() == 3)
+    {
+      frontend_measurement_covariance.setZero();
+      frontend_measurement_covariance.block<3, 3>(0, 0) =
+          navigation_covariance.block<3, 3>(0, 0);
+      frontend_measurement_covariance.block<3, 3>(6, 6) =
+          navigation_covariance.block<3, 3>(3, 3);
+      frontend_measurement_covariance.block<3, 3>(0, 6) =
+          navigation_covariance.block<3, 3>(0, 3);
+      frontend_measurement_covariance.block<3, 3>(6, 0) =
+          navigation_covariance.block<3, 3>(3, 0);
+      frontend_measurement_covariance.block<3, 3>(3, 3) = attitude_covariance;
+      for (int axis = 0; axis < 3; ++axis)
+      {
+        frontend_measurement_covariance(axis, axis) = std::max(
+            frontend_measurement_covariance(axis, axis),
+            frontend_position_variance_floor);
+        frontend_measurement_covariance(axis + 3, axis + 3) = std::max(
+            frontend_measurement_covariance(axis + 3, axis + 3),
+            frontend_attitude_variance_floor);
+        frontend_measurement_covariance(axis + 6, axis + 6) = std::max(
+            frontend_measurement_covariance(axis + 6, axis + 6),
+            frontend_velocity_variance_floor);
+      }
+      frontend_measurement_covariance_valid = sanitizeFrontendCovariance(
+          frontend_measurement_covariance,
+          frontend_measurement_variance_ceiling);
+    }
+  }
+  catch (const std::exception &exception)
+  {
+    ROS_WARN_STREAM_THROTTLE(
+        2.0, "[GNSS-FRONTEND] backend covariance unavailable: "
+                 << exception.what());
+  }
   state.gravity = p_assign->isamCurrentEstimate.at<gtsam::Rot3>(P(0)).matrix().transpose() *
                   ecef2rotation(p_assign->isamCurrentEstimate.at<gtsam::Vector3>(E(0))) *
                   gravity_init;
@@ -1639,8 +1700,8 @@ void GNSSProcess::addDoubleDifferenceFactors(
   Eigen::Vector3d antenna_offset;
   if (nolidar)
   {
-    rover_ecef = p_assign->initialEstimate.at<gtsam::Vector12>(F(frame_num)).head<3>() +
-                 rover_rotation * Tex_imu_r;
+    rover_ecef = p_assign->initialEstimate.at<gtsam::Vector12>(
+        F(frame_num)).head<3>() + rover_rotation * Tex_imu_r;
     antenna_offset = Tex_imu_r;
   }
   else
@@ -1942,12 +2003,29 @@ void GNSSProcess::addDoubleDifferenceFactors(
       continue;
     }
 
+    const double health_sigma_scale = rtk_enable_satellite_health
+        ? std::min(rtk_health_max_sigma_scale,
+                   1.0 / std::sqrt(std::max(pair_health, 1.0e-3)))
+        : 1.0;
+    const double effective_sigma = measurement_sigma * health_sigma_scale;
+
     ++provisional.consecutive_epochs;
     const double delta = ambiguity_sample - provisional.mean_ambiguity_m;
     provisional.mean_ambiguity_m += delta / provisional.consecutive_epochs;
     provisional.squared_deviation_sum +=
         delta * (ambiguity_sample - provisional.mean_ambiguity_m);
     provisional.last_timestamp = timestamp;
+
+    // Delayed admission is validation, not measurement decimation. Preserve
+    // each accepted DD with its original navigation-state key so the complete
+    // beginning of a subsequently admitted arc can be inserted retroactively.
+    if (reset_ambiguity && rtk_backfill_delayed_factors)
+    {
+      provisional.buffered_measurements.push_back(
+          {static_cast<size_t>(frame_num), antenna_offset,
+           satellite.satellite_ecef, reference.satellite_ecef,
+           measured, effective_sigma});
+    }
 
     if (reset_ambiguity && rtk_enable_delayed_ambiguity_admission &&
         provisional.consecutive_epochs <
@@ -1956,14 +2034,6 @@ void GNSSProcess::addDoubleDifferenceFactors(
       ++rtk_carrier_delayed_epoch;
       continue;
     }
-
-    const double health_sigma_scale = rtk_enable_satellite_health
-        ? std::min(rtk_health_max_sigma_scale,
-                   1.0 / std::sqrt(std::max(pair_health, 1.0e-3)))
-        : 1.0;
-    const double effective_sigma = measurement_sigma * health_sigma_scale;
-    const gtsam::SharedNoiseModel measurement_noise =
-        gtsam::noiseModel::Isotropic::Sigma(1, effective_sigma);
 
     if (reset_ambiguity)
     {
@@ -1976,7 +2046,9 @@ void GNSSProcess::addDoubleDifferenceFactors(
           ambiguity_id,
           AmbiguityState{key, timestamp,
                          integer_compatible ? satellite.wavelength : 0.0,
-                         1, false, 0}).first;
+                         rtk_backfill_delayed_factors
+                             ? provisional.consecutive_epochs : 1,
+                         false, 0}).first;
       const double initial_ambiguity = provisional.mean_ambiguity_m;
       p_assign->initialEstimate.insert(key, gtsam::Vector1(initial_ambiguity));
       p_assign->gtSAMgraph.add(gtsam::PriorFactor<gtsam::Vector1>(
@@ -2031,27 +2103,63 @@ void GNSSProcess::addDoubleDifferenceFactors(
       ++ambiguity->second.consecutive_epochs;
     }
     ambiguity->second.last_timestamp = timestamp;
-    ++ambiguity->second.dd_observation_count;
     ambiguity->second.latest_measured = measured;
     ambiguity->second.latest_geometry = geometry;
 
-    if (nolidar)
+    const auto state_is_available = [&](size_t historical_frame) {
+      const gtsam::Key key = nolidar
+          ? F(historical_frame) : A(historical_frame);
+      return p_assign->initialEstimate.exists(key) ||
+             p_assign->isamCurrentEstimate.exists(key);
+    };
+    const auto add_measurement_factor = [&]
+        (const ProvisionalAmbiguityArc::BufferedMeasurement &measurement) {
+      if (!state_is_available(measurement.frame_index))
+      {
+        ROS_WARN_STREAM_THROTTLE(
+            1.0, "[RTK-DD] cannot backfill admitted carrier factor at frame="
+                     << measurement.frame_index
+                     << "; navigation state has left the fixed-lag window");
+        return;
+      }
+      const auto measurement_noise = gtsam::noiseModel::Isotropic::Sigma(
+          1, measurement.effective_sigma_m);
+      if (nolidar)
+      {
+        p_assign->gtSAMgraph.add(ligo::DoubleDiffCarrierFactorNolidar(
+            R(measurement.frame_index), F(measurement.frame_index),
+            ambiguity->second.key, Tex_imu_r,
+            base_station_data_.ecefPosition(), measurement.satellite_ecef,
+            measurement.reference_ecef, measurement.measured_m,
+            measurement_noise));
+      }
+      else
+      {
+        p_assign->gtSAMgraph.add(ligo::DoubleDiffCarrierFactor(
+            E(0), P(0), A(measurement.frame_index), ambiguity->second.key,
+            measurement.antenna_offset, base_station_data_.ecefPosition(),
+            measurement.satellite_ecef, measurement.reference_ecef,
+            measurement.measured_m, measurement_noise));
+      }
+      factor_ids.push_back(id_accumulate++);
+      ++ambiguity->second.dd_observation_count;
+      ++rtk_double_difference_factors;
+      ++rtk_carrier_accepted_epoch;
+    };
+
+    if (reset_ambiguity && rtk_backfill_delayed_factors)
     {
-      p_assign->gtSAMgraph.add(ligo::DoubleDiffCarrierFactorNolidar(
-          R(frame_num), F(frame_num), ambiguity->second.key, Tex_imu_r,
-          base_station_data_.ecefPosition(), satellite.satellite_ecef,
-          reference.satellite_ecef, measured, measurement_noise));
+      for (const auto &buffered : provisional.buffered_measurements)
+        add_measurement_factor(buffered);
+      provisional.buffered_measurements.clear();
     }
     else
     {
-      p_assign->gtSAMgraph.add(ligo::DoubleDiffCarrierFactor(
-          E(0), P(0), A(frame_num), ambiguity->second.key, antenna_offset,
-          base_station_data_.ecefPosition(), satellite.satellite_ecef,
-          reference.satellite_ecef, measured, measurement_noise));
+      add_measurement_factor(
+          {static_cast<size_t>(frame_num), antenna_offset,
+           satellite.satellite_ecef, reference.satellite_ecef,
+           measured, effective_sigma});
     }
-    factor_ids.push_back(id_accumulate++);
-    ++rtk_double_difference_factors;
-    ++rtk_carrier_accepted_epoch;
     minimum_dd_sigma_m = std::min(minimum_dd_sigma_m, measurement_sigma);
     maximum_dd_sigma_m = std::max(maximum_dd_sigma_m, measurement_sigma);
     sum_dd_sigma_m += measurement_sigma;
@@ -2938,7 +3046,8 @@ bool GNSSProcess::AddFactor(gtsam::Rot3 rel_rot, gtsam::Point3 rel_pos, gtsam::V
   sat2cp[cur_key] = curr_cp_map;
 
   // Stage 3: add synchronized base/rover primary and L5 DD carrier factors.
-  addDoubleDifferenceFactors(curr_obs, curr_ephem, rot, time_current, factor_id_cur);
+  addDoubleDifferenceFactors(curr_obs, curr_ephem, rot, time_current,
+                             factor_id_cur);
   // if (frame_num < delete_thred)
   // {
   //   p_assign->gtSAMgraph.add(ligo::DdtSmoothFactor(C(frame_num-1), C(frame_num), p_assign->ddtNoise_init));
@@ -2980,10 +3089,10 @@ bool GNSSProcess::AddFactor(gtsam::Rot3 rel_rot, gtsam::Point3 rel_pos, gtsam::V
     // }
     // else
     {
-      // p_assign->gtSAMgraph.add(ligo::GnssLioHardFactorNoR(A(frame_num), ba, bg, sqrt_lidar, no_weight, p_assign->odomNoise)); //LioNoise)); // odomNoiseIMU));
-      p_assign->gtSAMgraph.add(ligo::GnssLioFactor(P(0), E(0), R(frame_num), A(frame_num), O(frame_num), G(frame_num), gravity_init, state_gravity, pos, vel, rot, ba, bg, acc, omg, sqrt_lidar, p_assign->odomNoise)); //LioNoise)); // odomNoiseIMU));
+      // p_assign->gtSAMgraph.add(ligo::GnssLioHardFactorNoR(A(frame_num), ba, bg, sqrt_lidar, no_weight, p_assign->lio_factor_noise_model)); //LioNoise)); // odomNoiseIMU));
+      p_assign->gtSAMgraph.add(ligo::GnssLioFactor(P(0), E(0), R(frame_num), A(frame_num), O(frame_num), G(frame_num), gravity_init, state_gravity, pos, vel, rot, ba, bg, acc, omg, sqrt_lidar, p_assign->lio_factor_noise_model)); //LioNoise)); // odomNoiseIMU));
     }
-      // p_assign->gtSAMgraph.add(ligo::GnssLioHardFactor(R(frame_num), A(frame_num), ba, bg, rot, sqrt_lidar, no_weight, p_assign->odomNoise)); //LioNoise)); // odomNoiseIMU));
+      // p_assign->gtSAMgraph.add(ligo::GnssLioHardFactor(R(frame_num), A(frame_num), ba, bg, rot, sqrt_lidar, no_weight, p_assign->lio_factor_noise_model)); //LioNoise)); // odomNoiseIMU));
     factor_id_cur.push_back(id_accumulate);
     id_accumulate += 1;    
   }

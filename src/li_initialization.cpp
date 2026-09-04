@@ -60,6 +60,34 @@ std::deque<double>               time_buffer;
 std::deque<sensor_msgs::Imu::Ptr> imu_deque;
 std::queue<std::vector<ObsPtr>> gnss_meas_buf;
 
+namespace
+{
+void warnDelayedCallback(const char *sensor, double message_timestamp)
+{
+    const double now = ros::Time::now().toSec();
+    if (now <= 0.0 || message_timestamp <= 0.0 ||
+        message_delay_warn_threshold <= 0.0)
+        return;
+    // Bag timestamps and the current ROS clock can have a constant epoch
+    // offset.  Measure backlog growth relative to the smallest arrival offset
+    // seen for each stream instead of interpreting that offset as queue delay.
+    static std::map<std::string, double> minimum_arrival_offset;
+    const double arrival_offset = now - message_timestamp;
+    auto result = minimum_arrival_offset.emplace(sensor, arrival_offset);
+    if (!result.second && arrival_offset < result.first->second)
+        result.first->second = arrival_offset;
+    const double delay = arrival_offset - result.first->second;
+    if (delay > message_delay_warn_threshold)
+    {
+        ROS_WARN_STREAM_THROTTLE(
+            2.0, "[MESSAGE-BACKLOG] " << sensor
+                 << " callback delay=" << delay << " s exceeds "
+                 << message_delay_warn_threshold
+                 << " s; ROS callback queue or processing may be backlogged");
+    }
+}
+}  // namespace
+
 void gnss_ephem_callback(const GnssEphemMsgConstPtr &ephem_msg)
 {
     EphemPtr ephem = msg2ephem(ephem_msg);
@@ -128,7 +156,11 @@ void rtk_lla_callback(const sensor_msgs::NavSatFixConstPtr &lla_msg)
 void gnss_meas_callback(const GnssMeasMsgConstPtr &meas_msg)
 {
     std::vector<ObsPtr> gnss_meas = msg2meas(meas_msg);
+    if (gnss_meas.empty()) return;
+    warnDelayedCallback("GNSS", time2sec(gnss_meas[0]->time) -
+                                  time_diff_gnss_local);
     
+    std::lock_guard<std::mutex> lock(mtx_buffer);
     latest_gnss_time = time2sec(gnss_meas[0]->time);
     // printf("gnss time: %f\n", latest_gnss_time);
 
@@ -143,6 +175,8 @@ void gnss_meas_callback(const GnssMeasMsgConstPtr &meas_msg)
 
 void gnss_meas_callback_urbannav(const nlosExclusion::GNSS_Raw_ArrayConstPtr &meas_msg)
 {
+    warnDelayedCallback("GNSS", meas_msg->header.stamp.toSec());
+    std::lock_guard<std::mutex> lock(mtx_buffer);
     rtklib_gnss_meas_callback(meas_msg, gnss_meas_buf);
 }
 
@@ -184,7 +218,8 @@ void gnss_tp_info_callback(const GnssTimePulseInfoMsgConstPtr &tp_msg) // time s
 
 void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg) 
 {
-    // mtx_buffer.lock();
+    warnDelayedCallback("LiDAR", msg->header.stamp.toSec());
+    std::lock_guard<std::mutex> lock(mtx_buffer);
     scan_count ++;
     // double preprocess_start_time = omp_get_wtime();
     if (msg->header.stamp.toSec() < last_timestamp_lidar)
@@ -241,7 +276,8 @@ void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg)
 
 void livox_pcl_cbk(const livox_ros_driver::CustomMsg::ConstPtr &msg) 
 {
-    // mtx_buffer.lock();
+    warnDelayedCallback("LiDAR", msg->header.stamp.toSec());
+    std::lock_guard<std::mutex> lock(mtx_buffer);
     // double preprocess_start_time = omp_get_wtime();
     scan_count ++;
     if (msg->header.stamp.toSec() < last_timestamp_lidar)
@@ -301,7 +337,8 @@ void livox_pcl_cbk(const livox_ros_driver::CustomMsg::ConstPtr &msg)
 
 void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in) 
 {
-    // mtx_buffer.lock();
+    warnDelayedCallback("IMU", msg_in->header.stamp.toSec());
+    std::lock_guard<std::mutex> lock(mtx_buffer);
 
     // publish_count ++;
     sensor_msgs::Imu::Ptr msg(new sensor_msgs::Imu(*msg_in));
@@ -331,6 +368,7 @@ void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in)
 
 bool sync_packages(MeasureGroup &meas, queue<std::vector<ObsPtr>> &gnss_msg)
 {
+    std::lock_guard<std::mutex> lock(mtx_buffer);
     if (nolidar)
     {
         if (is_first_gnss)

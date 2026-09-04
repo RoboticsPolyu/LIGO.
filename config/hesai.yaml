@@ -68,11 +68,15 @@ gnss:
     window_size: 10 # <= 10 # window size of GNSS observations used for intialization
     prior_noise: 1000 # 100 # factor cov for initial factors
     marg_noise: 0.1 # factor cov for marginalized factors
-    odo_noise: 0.1 # 1 # factor cov for LiDAR-Inertial factors
+    lio_navigation_residual_variance: 0.1 # variance scale after normalized LIO information
     grav_noise: 0.1 # 0.1 0.5 # factor cov for gravity factors
     psr_dopp_noise: 1.0 # factor cov for pseudo-range factors
     cp_noise: 0.1 # factor cov for carrier-phase factors
     gnss_ekf_noise: 0.01 # measurement cov for gnss in ekf of front-end
+    frontend_position_variance_floor: 0.04
+    frontend_velocity_variance_floor: 0.04
+    frontend_attitude_variance_floor: 0.00121847
+    frontend_measurement_variance_ceiling: 100.0
     gnss_local_online_sync: false                       # if perform online synchronization betwen GNSS and local time
     local_trigger_info_topic: "/external_trigger"   # external trigger info of the local sensor, if `gnss_local_online_sync` is 1
     gnss_local_time_diff: 27.062 # ? yes # difference between GNSS and local time (s), if `gnss_local_online_sync` is 0 18.0 # should be 
