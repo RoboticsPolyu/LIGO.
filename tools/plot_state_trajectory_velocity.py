@@ -267,16 +267,25 @@ def xyz(data: np.ndarray, prefix: str, suffix: str) -> np.ndarray:
 def load_inertial_explorer_gt(
     path: Path, start_time: float, end_time: float
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Stream ECEF samples within the estimator interval from a large IE report."""
+    """Stream IE ECEF samples, converting the report's UTC column to GPST."""
     timestamps = []
     positions = []
+    utc_to_gpst_seconds = 0.0
     with path.open("r", encoding="utf-8", errors="replace") as stream:
         for line in stream:
+            if line.lstrip().startswith("UTC Offset:"):
+                try:
+                    utc_to_gpst_seconds = float(line.split(":", 1)[1].split()[0])
+                except (ValueError, IndexError):
+                    raise ValueError(
+                        f"invalid UTC Offset metadata in ground truth: {line.strip()}"
+                    )
+                continue
             fields = line.split()
             if len(fields) < 9:
                 continue
             try:
-                timestamp = float(fields[0])
+                timestamp = float(fields[0]) + utc_to_gpst_seconds
             except ValueError:
                 continue
             if timestamp < start_time:
@@ -728,6 +737,36 @@ def quaternion_to_rotation_matrix(quaternion: np.ndarray) -> np.ndarray:
     ])
 
 
+def plot_frontend_covariance_eigenvalues(
+    axes: Iterable[plt.Axes], elapsed: np.ndarray,
+    eigenvalue_groups: Iterable[np.ndarray]
+) -> None:
+    """Plot ascending ESKF covariance eigenvalues on logarithmic axes."""
+    styles = (("minimum", "#0072B2"), ("middle", "#E69F00"),
+              ("maximum", "#D55E00"))
+    metadata = (
+        ("Position covariance eigenvalues", r"variance [$m^2$]"),
+        ("Attitude-error covariance eigenvalues", r"variance [$rad^2$]"),
+        ("Velocity covariance eigenvalues", r"variance [$(m/s)^2$]"),
+    )
+    for axis, values, (title, ylabel) in zip(
+        axes, eigenvalue_groups, metadata
+    ):
+        values = np.asarray(values, dtype=float).copy()
+        # A covariance should be positive semidefinite. Do not hide a negative
+        # eigenvalue by taking abs(); omit it from the log plot instead.
+        values[values <= 0.0] = np.nan
+        for index, (label, color) in enumerate(styles):
+            axis.plot(elapsed, values[:, index], label=label, color=color,
+                      linewidth=1.0)
+        axis.set_yscale("log")
+        axis.set_title(title)
+        axis.set_ylabel(ylabel)
+        axis.grid(True, which="both", alpha=0.25)
+        axis.legend(loc="best", ncol=3)
+    axes[-1].set_xlabel("elapsed LiDAR time [s]")
+
+
 def main() -> None:
     args = parse_args()
     configure_plot_style()
@@ -803,6 +842,33 @@ def main() -> None:
         & np.isfinite(timestamp)
         & np.all(np.isfinite(ecef_position_all), axis=1)
     )
+    backend_ecef_position = np.empty((0, 3))
+    backend_timestamp = np.empty(0)
+    backend_columns = (
+        "backend_timestamp_gpst_s", "backend_state_valid",
+        "backend_ecef_pos_x_m", "backend_ecef_pos_y_m",
+        "backend_ecef_pos_z_m",
+    )
+    if set(backend_columns).issubset(available_columns):
+        backend_timestamp_all = np.asarray(
+            data["backend_timestamp_gpst_s"], dtype=float
+        )
+        backend_ecef_position_all = xyz(data, "backend_ecef_pos", "m")
+        backend_mask = (
+            (np.asarray(data["backend_state_valid"], dtype=int) == 1)
+            & np.isfinite(backend_timestamp_all)
+            & np.all(np.isfinite(backend_ecef_position_all), axis=1)
+        )
+        backend_indices = np.flatnonzero(backend_mask)
+        if backend_indices.size:
+            # State rows are emitted at LiDAR rate and repeat the most recent
+            # graph state. Plot one sample for each true backend/GNSS epoch.
+            _, unique_indices = np.unique(
+                backend_timestamp_all[backend_indices], return_index=True
+            )
+            backend_indices = backend_indices[np.sort(unique_indices)]
+            backend_timestamp = backend_timestamp_all[backend_indices]
+            backend_ecef_position = backend_ecef_position_all[backend_indices]
 
     trajectory_3d_figure = plt.figure(figsize=(15, 7), constrained_layout=True)
     local_trajectory_axis = trajectory_3d_figure.add_subplot(1, 2, 1, projection="3d")
@@ -831,6 +897,46 @@ def main() -> None:
     pvt_solution_figure = None
     dd_efficiency_figure = None
     lambda_success_figure = None
+    frontend_covariance_figure = None
+
+    frontend_covariance_columns = (
+        tuple(f"frontend_pos_cov_eig_{rank}_m2"
+              for rank in ("min", "mid", "max")),
+        tuple(f"frontend_rot_cov_eig_{rank}_rad2"
+              for rank in ("min", "mid", "max")),
+        tuple(f"frontend_vel_cov_eig_{rank}_m2ps2"
+              for rank in ("min", "mid", "max")),
+    )
+    flat_covariance_columns = tuple(
+        column for group in frontend_covariance_columns for column in group
+    )
+    if set(flat_covariance_columns).issubset(available_columns):
+        covariance_values = tuple(
+            np.column_stack([data[column] for column in group]).astype(float)
+            for group in frontend_covariance_columns
+        )
+        covariance_mask = np.isfinite(timestamp) & np.any(
+            np.column_stack([
+                np.any(np.isfinite(values), axis=1)
+                for values in covariance_values
+            ]), axis=1
+        )
+        if np.any(covariance_mask):
+            covariance_elapsed = (
+                timestamp[covariance_mask] - timestamp[covariance_mask][0]
+            )
+            frontend_covariance_figure, covariance_axes = plt.subplots(
+                3, 1, figsize=(13, 10), constrained_layout=True, sharex=True
+            )
+            plot_frontend_covariance_eigenvalues(
+                covariance_axes, covariance_elapsed,
+                tuple(values[covariance_mask] for values in covariance_values),
+            )
+    else:
+        print(
+            "Info: state CSV has no frontend covariance eigenvalues "
+            "(requires state_log_version >= 4); skipping covariance plot"
+        )
 
     plot_trajectory(
         local_trajectory_axis,
@@ -923,6 +1029,10 @@ def main() -> None:
         local_velocity_from_ecef = ecef_velocity @ ecef_from_local
 
         plotted_ecef = ecef_position if args.absolute_ecef else estimate_local_from_ecef
+        plotted_backend = (
+            backend_ecef_position if args.absolute_ecef else
+            (backend_ecef_position - ecef_anchor) @ ecef_from_local
+        )
         plotted_gt = None
         plotted_rtk_pvt = None
         pvt_carrier_solution = np.empty(0, dtype=int)
@@ -1060,6 +1170,9 @@ def main() -> None:
                 f"3D={np.sqrt(np.mean(pvt_3d ** 2)):.3f}, "
                 f"3D max={np.max(pvt_3d):.3f}"
             )
+        matched_gt_ecef = None
+        estimate_for_gt_ecef = None
+        gt_error_elapsed = None
         if args.ground_truth:
             if not args.ground_truth.is_file():
                 raise FileNotFoundError(f"ground-truth file does not exist: {args.ground_truth}")
@@ -1074,13 +1187,44 @@ def main() -> None:
                           gt_position[:, component])
                 for component in range(3)
             ])
+            estimate_for_gt_ecef = ecef_position
+            gt_error_elapsed = timestamp_ecef - timestamp_ecef[0]
+            print(f"Ground truth source: external file {args.ground_truth}")
+        else:
+            embedded_gt_columns = (
+                "gt_timestamp_gpst_s", "gt_valid",
+                "gt_ecef_x_m", "gt_ecef_y_m", "gt_ecef_z_m",
+            )
+            if set(embedded_gt_columns).issubset(available_columns):
+                embedded_gt_all = xyz(data, "gt_ecef", "m")
+                embedded_gt_mask = (
+                    ecef_mask
+                    & (np.asarray(data["gt_valid"], dtype=int) == 1)
+                    & np.isfinite(np.asarray(
+                        data["gt_timestamp_gpst_s"], dtype=float
+                    ))
+                    & np.all(np.isfinite(embedded_gt_all), axis=1)
+                )
+                if np.any(embedded_gt_mask):
+                    matched_gt_ecef = embedded_gt_all[embedded_gt_mask]
+                    estimate_for_gt_ecef = ecef_position_all[embedded_gt_mask]
+                    embedded_lidar_timestamp = timestamp[embedded_gt_mask]
+                    gt_error_elapsed = (
+                        embedded_lidar_timestamp - embedded_lidar_timestamp[0]
+                    )
+                    print(
+                        "Ground truth source: timestamp-interpolated samples "
+                        f"embedded in state CSV ({matched_gt_ecef.shape[0]} rows)"
+                    )
+
+        if matched_gt_ecef is not None:
             plotted_gt = (matched_gt_ecef if args.absolute_ecef else
                           (matched_gt_ecef - ecef_anchor) @ ecef_from_local)
             # Report every error component in one fixed local frame. This is
             # independent of --absolute-ecef, which affects trajectory display
             # only; the common translation cancels before rotation.
             position_error = (
-                ecef_position - matched_gt_ecef
+                estimate_for_gt_ecef - matched_gt_ecef
             ) @ ecef_from_local
             error_figure, (error_component_axis, error_norm_axis) = plt.subplots(
                 2, 1, figsize=(13, 9), constrained_layout=True, sharex=True
@@ -1088,7 +1232,7 @@ def main() -> None:
             plot_position_errors(
                 error_component_axis,
                 error_norm_axis,
-                timestamp_ecef - timestamp_ecef[0],
+                gt_error_elapsed,
                 position_error,
             )
             error_component_axis.set_title(
@@ -1174,6 +1318,31 @@ def main() -> None:
             plotted_gt,
             component_indices=(1, 2),
         )
+
+        if plotted_backend.size:
+            backend_style = dict(
+                color="#CC79A7", linewidth=1.05, linestyle="--",
+                alpha=0.9, label="GNSS backend states",
+            )
+            ecef_trajectory_axis.plot(
+                plotted_backend[:, 0], plotted_backend[:, 1],
+                plotted_backend[:, 2], **backend_style
+            )
+            for axis, components in (
+                (ecef_trajectory_2d_axis, (0, 1)),
+                (ecef_trajectory_xz_axis, (0, 2)),
+                (ecef_trajectory_yz_axis, (1, 2)),
+            ):
+                axis.plot(
+                    plotted_backend[:, components[0]],
+                    plotted_backend[:, components[1]], **backend_style
+                )
+                axis.legend(loc="best")
+            ecef_trajectory_axis.legend(loc="best")
+            print(
+                f"Pure backend trajectory: {backend_timestamp.size} unique "
+                "GNSS graph epoch(s)"
+            )
 
         if plotted_rtk_pvt is not None:
             ecef_trajectory_xz_axis.plot(
@@ -1386,6 +1555,9 @@ def main() -> None:
         figures.append((dd_efficiency_figure, "dd_efficiency", "DD carrier efficiency"))
     if lambda_success_figure is not None:
         figures.append((lambda_success_figure, "lambda_success", "LAMBDA success bounds"))
+    if frontend_covariance_figure is not None:
+        figures.append((frontend_covariance_figure, "frontend_covariance",
+                        "Frontend covariance eigenvalues"))
     for figure, _, title in figures:
         figure.suptitle(f"LIGO {title} — {args.input.name}", fontsize=14)
     if args.output:

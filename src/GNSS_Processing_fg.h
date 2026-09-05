@@ -244,10 +244,15 @@ class GNSSProcess
   Eigen::Matrix<double, 9, 9> frontend_measurement_covariance =
       Eigen::Matrix<double, 9, 9>::Identity();
   bool frontend_measurement_covariance_valid = false;
+  // When false the backend continues optimizing and logging, but its pose,
+  // velocity, attitude, gravity, and covariance are not fused into the ESKF.
+  bool enable_backend_to_frontend_feedback = true;
   double frontend_position_variance_floor = 0.04;
   double frontend_velocity_variance_floor = 0.04;
   double frontend_attitude_variance_floor = 0.00121847;
   double frontend_measurement_variance_ceiling = 100.0;
+  // Inflate the frontend ESKF covariance before forming backend LIO factors.
+  double frontend_covariance_scale = 1.0;
   double relative_sqrt_info = 10;
   double cp_weight = 1.0;
   // Base/rover RTK controls. The legacy pseudorange/Doppler path remains on
@@ -355,6 +360,8 @@ class GNSSProcess
     void updateStateFromEstimate(state_output &state);
     void pruneCarrierPhaseHistoryByFrame();
     void pruneCarrierPhaseHistoryByTime(double time_current);
+    /// Restore the legacy feature-count/anisotropy normalization, then apply
+    /// the configured covariance inflation without losing its absolute effect.
     void normalizeLidarInformation();
     void predictReceiverClock(double delta_t, double (&rcv_dt)[4], double &rcv_ddt) const;
     /// Refresh raw and front-end-valid sky-view layers for the current rover epoch.

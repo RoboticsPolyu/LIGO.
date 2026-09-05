@@ -72,11 +72,13 @@ gnss:
     grav_noise: 0.1 # 0.1 0.5 # factor cov for gravity factors
     psr_dopp_noise: 0.1 # factor cov for pseudo-range factors
     cp_noise: 0.01 # factor cov for carrier-phase factors
+    enable_backend_to_frontend_feedback: true # false: keep backend estimation/logging, but do not correct the frontend ESKF
     gnss_ekf_noise: 0.01 # measurement cov for gnss in ekf of front-end
     frontend_position_variance_floor: 0.04
     frontend_velocity_variance_floor: 0.04
     frontend_attitude_variance_floor: 0.00121847
     frontend_measurement_variance_ceiling: 100.0
+    frontend_covariance_scale: 1.0
     gnss_local_online_sync: false                       # if perform online synchronization betwen GNSS and local time
     local_trigger_info_topic: "/external_trigger"   # external trigger info of the local sensor, if `gnss_local_online_sync` is 1
     gnss_local_time_diff: 18.0 # 9.062 # ? yes # difference between GNSS and local time (s), if `gnss_local_online_sync` is 0 18.0 # should be 

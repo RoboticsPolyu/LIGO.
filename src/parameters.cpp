@@ -193,6 +193,11 @@ void readParameters(ros::NodeHandle &nh)
   nh.param<double>("mapping/dyn_filter_resolution",dyn_filter_resolution,0.1);
   // nh.param<double>("gnss/odo_weight",p_gnss->odo_weight, 0.1);
         nh.param<double>("gnss/gnss_ekf_noise",gnss_ekf_noise,0.01);
+  nh.param<bool>("gnss/enable_backend_to_frontend_feedback",
+                 p_gnss->enable_backend_to_frontend_feedback, true);
+  ROS_INFO_STREAM("[GNSS-FRONTEND] backend feedback "
+                  << (p_gnss->enable_backend_to_frontend_feedback
+                          ? "enabled" : "disabled (backend remains active)"));
   nh.param<double>("gnss/frontend_position_variance_floor",
                    p_gnss->frontend_position_variance_floor, 0.04);
   nh.param<double>("gnss/frontend_velocity_variance_floor",
@@ -201,6 +206,16 @@ void readParameters(ros::NodeHandle &nh)
                    p_gnss->frontend_attitude_variance_floor, 0.00121847);
   nh.param<double>("gnss/frontend_measurement_variance_ceiling",
                    p_gnss->frontend_measurement_variance_ceiling, 100.0);
+  nh.param<double>("gnss/frontend_covariance_scale",
+                   p_gnss->frontend_covariance_scale, 1.0);
+  if (!std::isfinite(p_gnss->frontend_covariance_scale) ||
+      p_gnss->frontend_covariance_scale <= 0.0)
+  {
+      ROS_WARN_STREAM("Invalid gnss/frontend_covariance_scale="
+                      << p_gnss->frontend_covariance_scale
+                      << "; using 1.0");
+      p_gnss->frontend_covariance_scale = 1.0;
+  }
   nh.param<vector<double>>("gnss/gnss_extrinsic_T", extrinT_gnss, vector<double>());
   nh.param<vector<double>>("gnss/gnss_extrinsic_R", extrinR_gnss, vector<double>());
 
@@ -487,6 +502,14 @@ void open_file()
             "ecef_gravity_x_mps2,ecef_gravity_y_mps2,ecef_gravity_z_mps2,"
             "anchor_e0_x_m,anchor_e0_y_m,anchor_e0_z_m,"
             "alignment_p0_q_w,alignment_p0_q_x,alignment_p0_q_y,alignment_p0_q_z,"
+            "backend_timestamp_gpst_s,backend_state_valid,"
+            "backend_local_pos_x_m,backend_local_pos_y_m,backend_local_pos_z_m,"
+            "backend_ecef_pos_x_m,backend_ecef_pos_y_m,backend_ecef_pos_z_m,"
+            "backend_local_vel_x_mps,backend_local_vel_y_mps,backend_local_vel_z_mps,"
+            "backend_ecef_vel_x_mps,backend_ecef_vel_y_mps,backend_ecef_vel_z_mps,"
+            "backend_local_q_w,backend_local_q_x,backend_local_q_y,backend_local_q_z,"
+            "backend_ecef_q_w,backend_ecef_q_x,backend_ecef_q_y,backend_ecef_q_z,"
+            "gt_timestamp_gpst_s,gt_valid,gt_ecef_x_m,gt_ecef_y_m,gt_ecef_z_m,"
             "lidar_imu_t_x_m,lidar_imu_t_y_m,lidar_imu_t_z_m,"
             "lidar_imu_q_w,lidar_imu_q_x,lidar_imu_q_y,lidar_imu_q_z,"
             "input_satellites,valid_satellites,rtk_candidate_satellites,"
@@ -497,6 +520,9 @@ void open_file()
             "dd_carrier_candidates_epoch,dd_carrier_accepted_epoch,"
             "dd_carrier_prefit_rejected_epoch,dd_carrier_health_rejected_epoch,"
             "dd_carrier_delayed_epoch,dd_mean_satellite_health_epoch,"
+            "frontend_pos_cov_eig_min_m2,frontend_pos_cov_eig_mid_m2,frontend_pos_cov_eig_max_m2,"
+            "frontend_rot_cov_eig_min_rad2,frontend_rot_cov_eig_mid_rad2,frontend_rot_cov_eig_max_rad2,"
+            "frontend_vel_cov_eig_min_m2ps2,frontend_vel_cov_eig_mid_m2ps2,frontend_vel_cov_eig_max_m2ps2,"
             "state_log_version\n";
         fout_state.setf(ios::fixed, ios::floatfield);
         fout_state.precision(9);

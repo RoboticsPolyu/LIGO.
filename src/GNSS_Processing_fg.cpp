@@ -1146,9 +1146,14 @@ void GNSSProcess::updateStateFromEstimate(state_output &state)
         2.0, "[GNSS-FRONTEND] backend covariance unavailable: "
                  << exception.what());
   }
-  state.gravity = p_assign->isamCurrentEstimate.at<gtsam::Rot3>(P(0)).matrix().transpose() *
-                  ecef2rotation(p_assign->isamCurrentEstimate.at<gtsam::Vector3>(E(0))) *
-                  gravity_init;
+  // Gravity is part of the frontend state as well.  Do not let it bypass the
+  // feedback switch while pose/velocity/attitude fusion is disabled.
+  if (enable_backend_to_frontend_feedback)
+  {
+    state.gravity = p_assign->isamCurrentEstimate.at<gtsam::Rot3>(P(0)).matrix().transpose() *
+                    ecef2rotation(p_assign->isamCurrentEstimate.at<gtsam::Vector3>(E(0))) *
+                    gravity_init;
+  }
 }
 
 void GNSSProcess::normalizeLidarInformation()
@@ -1172,22 +1177,39 @@ void GNSSProcess::normalizeLidarInformation()
   norm_vec_num = 0;
   p_assign->process_feat_num = 0;
 
-  const double minimum_information =
-      std::min({sqrt_lidar(0, 0), sqrt_lidar(1, 1), sqrt_lidar(2, 2)});
-  const double maximum_information =
-      std::max({sqrt_lidar(0, 0), sqrt_lidar(1, 1), sqrt_lidar(2, 2)});
-  if (minimum_information <= 0.0)
+  if (!sqrt_lidar.allFinite())
   {
-    // Protect normalization from invalid/degenerate information matrices.
-    ROS_WARN("Skipping lidar information normalization: non-positive diagonal");
+    ROS_WARN_THROTTLE(
+        2.0, "Invalid frontend square-root information: non-finite or "
+             "non-positive diagonal");
     invalid_lidar = true;
     return;
   }
 
-  const double scale = maximum_information / minimum_information > 3.0
-                           ? 0.5
-                           : std::max(lidar_weight, 0.5);
-  sqrt_lidar *= scale / minimum_information;
+  const double minimum_information =
+      std::min({sqrt_lidar(0, 0), sqrt_lidar(1, 1), sqrt_lidar(2, 2)});
+  const double maximum_information =
+      std::max({sqrt_lidar(0, 0), sqrt_lidar(1, 1), sqrt_lidar(2, 2)});
+  if (!std::isfinite(minimum_information) || minimum_information <= 0.0)
+  {
+    ROS_WARN_THROTTLE(
+        2.0, "Skipping lidar information normalization: non-positive "
+             "position-information diagonal");
+    invalid_lidar = true;
+    return;
+  }
+
+  const double normalization =
+      maximum_information / minimum_information > 3.0
+          ? 0.5
+          : std::max(lidar_weight, 0.5);
+  // The legacy normalization fixes the minimum position square-root
+  // information. A uniform covariance scale present before this operation
+  // would cancel out, so re-apply it afterwards: Sigma'=s Sigma => W'=W/sqrt(s).
+  const double covariance_scale =
+      std::max(frontend_covariance_scale, std::numeric_limits<double>::epsilon());
+  sqrt_lidar *= normalization /
+                (minimum_information * std::sqrt(covariance_scale));
 }
 
 void GNSSProcess::predictReceiverClock(double delta_t,

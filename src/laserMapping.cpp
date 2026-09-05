@@ -72,6 +72,10 @@ std::vector<ObsPtr> gnss_cur;
 Eigen::Vector3d first_pvt_anc, first_lla_anc;
 Eigen::Vector3d first_pvt_used, first_lla_used;
 
+// Optional file-based ground truth retained independently from receiver PVT.
+// Each sample is [GPST seconds, ECEF x, ECEF y, ECEF z].
+std::vector<Eigen::Vector4d> gt_ecef_samples;
+
 bool  flg_reset = false, flg_exit = false;
 
 //surf feature in map
@@ -307,9 +311,110 @@ void writeStateEstimate(double timestamp, const state_output &state,
         ? Eigen::Quaterniond(ecef_from_local)
         : Eigen::Quaterniond(nan, nan, nan, nan);
     const Eigen::Quaterniond lidar_imu_q(state.offset_R_L_I);
+    const double gt_query_timestamp = timestamp + time_diff_gnss_local;
+    bool gt_valid = false;
+    Eigen::Vector3d gt_ecef_position = Eigen::Vector3d::Constant(nan);
+    if (!gt_ecef_samples.empty() && std::isfinite(gt_query_timestamp))
+    {
+        const auto upper = std::lower_bound(
+            gt_ecef_samples.begin(), gt_ecef_samples.end(), gt_query_timestamp,
+            [](const Eigen::Vector4d &sample, double query_time)
+            {
+                return sample[0] < query_time;
+            });
+        if (upper != gt_ecef_samples.end() &&
+            (*upper)[0] == gt_query_timestamp)
+        {
+            gt_ecef_position = upper->segment<3>(1);
+            gt_valid = gt_ecef_position.allFinite();
+        }
+        else if (upper != gt_ecef_samples.begin() &&
+                 upper != gt_ecef_samples.end())
+        {
+            const auto lower = std::prev(upper);
+            const double dt = (*upper)[0] - (*lower)[0];
+            if (std::isfinite(dt) && dt > 0.0)
+            {
+                const double alpha =
+                    (gt_query_timestamp - (*lower)[0]) / dt;
+                gt_ecef_position =
+                    (1.0 - alpha) * lower->segment<3>(1) +
+                    alpha * upper->segment<3>(1);
+                gt_valid = gt_ecef_position.allFinite();
+            }
+        }
+    }
+    // Keep the pure backend state separate from the high-rate frontend state.
+    // The backend sample is intentionally repeated between GNSS updates, but
+    // its own timestamp lets readers retain exactly one row per graph epoch.
+    bool backend_state_valid = false;
+    double backend_timestamp = nan;
+    Eigen::Vector3d backend_local_position = Eigen::Vector3d::Constant(nan);
+    Eigen::Vector3d backend_ecef_position = Eigen::Vector3d::Constant(nan);
+    Eigen::Vector3d backend_local_velocity = Eigen::Vector3d::Constant(nan);
+    Eigen::Vector3d backend_ecef_velocity = Eigen::Vector3d::Constant(nan);
+    Eigen::Quaterniond backend_local_q(nan, nan, nan, nan);
+    Eigen::Quaterniond backend_ecef_q(nan, nan, nan, nan);
+    if (ecef_valid && !nolidar && gnss->frame_num > 0)
+    {
+        try
+        {
+            const gtsam::Key backend_navigation_key = A(gnss->frame_num - 1);
+            const gtsam::Key backend_attitude_key = R(gnss->frame_num - 1);
+            if (gnss->p_assign->isamCurrentEstimate.exists(backend_navigation_key) &&
+                gnss->p_assign->isamCurrentEstimate.exists(backend_attitude_key))
+            {
+                const gtsam::Vector6 backend_navigation =
+                    gnss->p_assign->isamCurrentEstimate.at<gtsam::Vector6>(
+                        backend_navigation_key);
+                const Eigen::Matrix3d backend_local_rotation =
+                    gnss->p_assign->isamCurrentEstimate.at<gtsam::Rot3>(
+                        backend_attitude_key).matrix();
+                backend_local_position = backend_navigation.segment<3>(0);
+                backend_local_velocity = backend_navigation.segment<3>(3);
+                backend_ecef_position =
+                    ecef_anchor + ecef_from_local * backend_local_position;
+                backend_ecef_velocity =
+                    ecef_from_local * backend_local_velocity;
+                backend_local_q = Eigen::Quaterniond(backend_local_rotation);
+                backend_ecef_q = Eigen::Quaterniond(
+                    ecef_from_local * backend_local_rotation);
+                backend_timestamp = gnss->last_gnss_time;
+                backend_state_valid = std::isfinite(backend_timestamp) &&
+                    backend_ecef_position.allFinite();
+            }
+        }
+        catch (const std::exception &exception)
+        {
+            ROS_WARN_STREAM_THROTTLE(
+                2.0, "[STATE-LOG] backend state unavailable: "
+                         << exception.what());
+        }
+    }
     const size_t input_satellites = gnss ? gnss->latestInputSatelliteCount() : 0;
     const size_t valid_satellites = gnss ? gnss->latestValidSatelliteCount() : 0;
     const size_t rtk_satellites = gnss ? gnss->rtkSatelliteDirections().size() : 0;
+    const auto covariance_eigenvalues = [&](int offset) -> Eigen::Vector3d
+    {
+        const Eigen::Matrix3d covariance =
+            0.5 * (kf_output.P_.block<3, 3>(offset, offset) +
+                   kf_output.P_.block<3, 3>(offset, offset).transpose());
+        if (!covariance.allFinite())
+            return Eigen::Vector3d::Constant(nan);
+        const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(
+            covariance, Eigen::EigenvaluesOnly);
+        if (solver.info() != Eigen::Success)
+            return Eigen::Vector3d::Constant(nan);
+        return solver.eigenvalues();
+    };
+    // state_output tangent ordering: position [0:3], rotation [3:6],
+    // velocity [6:9]. Eigenvalues are logged in ascending order.
+    const Eigen::Vector3d frontend_position_covariance_eigenvalues =
+        covariance_eigenvalues(0);
+    const Eigen::Vector3d frontend_rotation_covariance_eigenvalues =
+        covariance_eigenvalues(3);
+    const Eigen::Vector3d frontend_velocity_covariance_eigenvalues =
+        covariance_eigenvalues(6);
     const auto write_vector = [&](const Eigen::Vector3d &value)
     {
         fout_state << ',' << value.x() << ',' << value.y() << ',' << value.z();
@@ -333,6 +438,19 @@ void writeStateEstimate(double timestamp, const state_output &state,
     write_vector(ecef_anchor);
     fout_state << ',' << alignment_q.w() << ',' << alignment_q.x()
                << ',' << alignment_q.y() << ',' << alignment_q.z();
+    fout_state << ',' << backend_timestamp
+               << ',' << static_cast<int>(backend_state_valid);
+    write_vector(backend_local_position);
+    write_vector(backend_ecef_position);
+    write_vector(backend_local_velocity);
+    write_vector(backend_ecef_velocity);
+    fout_state << ',' << backend_local_q.w() << ',' << backend_local_q.x()
+               << ',' << backend_local_q.y() << ',' << backend_local_q.z()
+               << ',' << backend_ecef_q.w() << ',' << backend_ecef_q.x()
+               << ',' << backend_ecef_q.y() << ',' << backend_ecef_q.z();
+    fout_state << ',' << gt_query_timestamp
+               << ',' << static_cast<int>(gt_valid);
+    write_vector(gt_ecef_position);
     write_vector(state.offset_T_L_I);
     fout_state << ',' << lidar_imu_q.w() << ',' << lidar_imu_q.x()
                << ',' << lidar_imu_q.y() << ',' << lidar_imu_q.z();
@@ -354,7 +472,16 @@ void writeStateEstimate(double timestamp, const state_output &state,
                << ',' << (gnss ? gnss->rtk_carrier_health_rejected_epoch : 0)
                << ',' << (gnss ? gnss->rtk_carrier_delayed_epoch : 0)
                << ',' << (gnss ? gnss->rtk_mean_satellite_health_epoch : 1.0)
-               << ",3\n";
+               << ',' << frontend_position_covariance_eigenvalues.x()
+               << ',' << frontend_position_covariance_eigenvalues.y()
+               << ',' << frontend_position_covariance_eigenvalues.z()
+               << ',' << frontend_rotation_covariance_eigenvalues.x()
+               << ',' << frontend_rotation_covariance_eigenvalues.y()
+               << ',' << frontend_rotation_covariance_eigenvalues.z()
+               << ',' << frontend_velocity_covariance_eigenvalues.x()
+               << ',' << frontend_velocity_covariance_eigenvalues.y()
+               << ',' << frontend_velocity_covariance_eigenvalues.z()
+               << ",6\n";
 }
 
 /**
@@ -598,8 +725,10 @@ Eigen::Matrix<double, 24, 24> navigationSqrtInformation()
     // The GNSS factor graph consumes the original navigation-state ordering.
     // Marginalize the appended LiDAR extrinsics by taking the navigation
     // covariance block before converting it to square-root information.
+    const double covariance_scale =
+        p_gnss ? p_gnss->frontend_covariance_scale : 1.0;
     const Eigen::Matrix<double, 24, 24> navigation_covariance =
-        kf_output.P_.block<24, 24>(0, 0);
+        covariance_scale * kf_output.P_.block<24, 24>(0, 0);
     return Eigen::LLT<Eigen::Matrix<double, 24, 24>>(
         navigation_covariance.inverse()).matrixL().transpose();
 }
@@ -906,7 +1035,10 @@ int main(int argc, char** argv)
         // Always record the receiver PVT stream. pvt_is_gt only controls
         // whether it also supplies global-alignment observations.
         sub_rtk_pvt_info = nh.subscribe(rtk_pvt_topic, 1000, rtk_pvt_callback);
-        if (!p_gnss->p_assign->pvt_is_gt)
+        const bool gt_file_configured = std::any_of(
+            gt_fname.begin(), gt_fname.end(),
+            [](unsigned char character) { return !std::isspace(character); });
+        if (gt_file_configured)
         {
             std::vector<Eigen::Vector4d> gt_holder;
             if (gt_file_type == LIVOX)
@@ -926,20 +1058,46 @@ int main(int argc, char** argv)
                 GtfromTXT_INERTIAL_EXPLORER(LOCAL_FILE_DIR(gt_fname), gt_holder);
             }
             std::cout << "check gt size:" << gt_holder.size() << std::endl;
-            if (gt_file_type == M2DGR)
+            gt_ecef_samples.clear();
+            gt_ecef_samples.reserve(gt_holder.size());
+            for (const Eigen::Vector4d &sample : gt_holder)
             {
-                for (size_t i = 0; i < gt_holder.size(); i++)
-                {
-                    inputpvt_ecef(gt_holder[i][0], gt_holder[i][1], gt_holder[i][2], gt_holder[i][3], p_gnss->first_lla_pvt, p_gnss->first_xyz_ecef_pvt, p_gnss->pvt_time, 
-                            p_gnss->pvt_holder, p_gnss->diff_holder, p_gnss->float_holder); // 
-                }
+                Eigen::Vector4d ecef_sample;
+                ecef_sample[0] = sample[0];
+                ecef_sample.segment<3>(1) =
+                    gt_file_type == M2DGR
+                        ? sample.segment<3>(1)
+                        : geo2ecef(sample.segment<3>(1));
+                if (ecef_sample.allFinite())
+                    gt_ecef_samples.push_back(ecef_sample);
             }
-            else
-            {
-                for (size_t i = 0; i < gt_holder.size(); i++)
+            std::sort(
+                gt_ecef_samples.begin(), gt_ecef_samples.end(),
+                [](const Eigen::Vector4d &left, const Eigen::Vector4d &right)
                 {
-                    inputpvt_lla(gt_holder[i][0], gt_holder[i][1], gt_holder[i][2], gt_holder[i][3], p_gnss->first_lla_pvt, p_gnss->first_xyz_ecef_pvt, p_gnss->pvt_time, 
-                            p_gnss->pvt_holder, p_gnss->diff_holder, p_gnss->float_holder); // 
+                    return left[0] < right[0];
+                });
+            ROS_INFO_STREAM("[GT-LOG] loaded " << gt_ecef_samples.size()
+                            << " ECEF samples from " << LOCAL_FILE_DIR(gt_fname));
+
+            // Preserve the historical option in which file GT also fills the
+            // evaluation PVT containers. It remains independent of CSV GT logging.
+            if (!p_gnss->p_assign->pvt_is_gt)
+            {
+                for (size_t i = 0; i < gt_holder.size(); ++i)
+                {
+                    if (gt_file_type == M2DGR)
+                        inputpvt_ecef(gt_holder[i][0], gt_holder[i][1],
+                            gt_holder[i][2], gt_holder[i][3],
+                            p_gnss->first_lla_pvt, p_gnss->first_xyz_ecef_pvt,
+                            p_gnss->pvt_time, p_gnss->pvt_holder,
+                            p_gnss->diff_holder, p_gnss->float_holder);
+                    else
+                        inputpvt_lla(gt_holder[i][0], gt_holder[i][1],
+                            gt_holder[i][2], gt_holder[i][3],
+                            p_gnss->first_lla_pvt, p_gnss->first_xyz_ecef_pvt,
+                            p_gnss->pvt_time, p_gnss->pvt_holder,
+                            p_gnss->diff_holder, p_gnss->float_holder);
                 }
             }
         }
@@ -1293,7 +1451,8 @@ int main(int argc, char** argv)
                                             break; // ?
                                         }
 
-                                        if (update_gnss)
+                                        if (update_gnss &&
+                                            p_gnss->enable_backend_to_frontend_feedback)
                                         {
                                             state_output out_state = kf_output.x_;
                                             kf_output.update_iterated_dyn_share_GNSS();
@@ -1469,7 +1628,8 @@ int main(int argc, char** argv)
                                     break; // ?
                                 }
 
-                                if (update_gnss)
+                                if (update_gnss &&
+                                    p_gnss->enable_backend_to_frontend_feedback)
                                 {
                                     state_output out_state = kf_output.x_;
                                     kf_output.update_iterated_dyn_share_GNSS();
@@ -1761,7 +1921,8 @@ int main(int argc, char** argv)
                                 }
                                 if (update_gnss)
                                 {
-                                    if (!nolidar)
+                                    if (!nolidar &&
+                                        p_gnss->enable_backend_to_frontend_feedback)
                                     {
                                         state_output out_state = kf_output.x_;
                                         kf_output.update_iterated_dyn_share_GNSS();

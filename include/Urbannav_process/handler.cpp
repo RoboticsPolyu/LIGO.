@@ -759,8 +759,22 @@ void GtfromTXT_INERTIAL_EXPLORER(
     }
 
     std::string line;
+    double utc_to_gpst_seconds = 0.0;
     while (std::getline(gt_file, line))
     {
+        const std::size_t offset_label = line.find("UTC Offset:");
+        if (offset_label != std::string::npos)
+        {
+            std::stringstream offset_stream(
+                line.substr(offset_label + std::string("UTC Offset:").size()));
+            if (!(offset_stream >> utc_to_gpst_seconds))
+            {
+                std::cerr << "Invalid UTC Offset in Inertial Explorer ground truth: "
+                          << line << std::endl;
+                return;
+            }
+            continue;
+        }
         std::stringstream ss(line);
         double utc_time, week, gps_time, latitude, longitude, height;
         if (!(ss >> utc_time >> week >> gps_time >> latitude >> longitude >> height))
@@ -768,7 +782,11 @@ void GtfromTXT_INERTIAL_EXPLORER(
             continue;  // Report metadata, column headings, and warnings.
         }
         Eigen::Vector4d gt_vec;
-        gt_vec << utc_time, latitude, longitude, height;
+        // All GNSS measurements in the estimator use continuous GPST.  The
+        // first IE report column is explicitly UTC, so apply the offset from
+        // the report header before storing or interpolating the truth sample.
+        gt_vec << utc_time + utc_to_gpst_seconds,
+                  latitude, longitude, height;
         gt.push_back(gt_vec);
     }
     std::cout << "Inertial Explorer gt size:" << gt.size() << std::endl;
